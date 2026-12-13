@@ -33,8 +33,8 @@ namespace Slime
         {
             [ReadOnly] public NativeArray<Particle> Ps;
             [ReadOnly] public NativeArray<int2> CellTable;
-            public int3 CellMin;
-            public int3 CellDims;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
 
             [WriteOnly] public NativeArray<Particle> MeanPos;
 
@@ -43,13 +43,15 @@ namespace Slime
                 Particle p = Ps[i];
                 float3 pos = p.Position;
                 int3 coord = PBF_Utils.GetCoord(pos);
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
                 float rho = 0.0f;
                 float3 posSum = float3.zero;
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         float3 neighborPos = Ps[j].Position;
@@ -74,8 +76,8 @@ namespace Slime
             [ReadOnly] public NativeArray<Particle> Ps;
             [ReadOnly] public NativeArray<Particle> MeanPos;
             [ReadOnly] public NativeArray<int2> CellTable;
-            public int3 CellMin;
-            public int3 CellDims;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
 
             [WriteOnly] public NativeArray<float4x4> GMatrix;
 
@@ -83,6 +85,8 @@ namespace Slime
             {
                 float3 pos = Ps[i].Position;
                 int3 coord = PBF_Utils.GetCoord(pos);
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
 
                 float3 meanPos = MeanPos[i].Position;
                 float rho = 0.0f;
@@ -92,7 +96,7 @@ namespace Slime
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         float3 neighborPos = Ps[j].Position;
@@ -224,8 +228,8 @@ namespace Slime
             [ReadOnly] public NativeArray<float4x4> GMatrix;
             [ReadOnly] public NativeHashMap<int3, int> GridLut;
             [ReadOnly] public NativeArray<int2> CellTable;
-            public int3 CellMin;
-            public int3 CellDims;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
             [ReadOnly] public NativeSlice<int4> ColorKeys;
             [NativeDisableParallelForRestriction] public NativeArray<float> Grid;
             public bool UseAnisotropic;
@@ -239,12 +243,14 @@ namespace Slime
                 int3 blockMax = (block * 2 + 1) + basePos;
                 var tempBlock = new NativeArray<float>(8 * 8 * 8, Allocator.Temp);
                 int3 tempBlockMin = block * 4 - 2;
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
 
                 for (int z = blockMin.z; z <= blockMax.z; ++z)
                 for (int y = blockMin.y; y <= blockMax.y; ++y)
                 for (int x = blockMin.x; x <= blockMax.x; ++x)
                 {
-                    int2 range = PBF_Utils.GetCellRange(new int3(x, y, z), CellMin, CellDims, CellTable);
+                    int2 range = PBF_Utils.GetCellRange(new int3(x, y, z), cellMin, cellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         Particle p = Ps[j];
@@ -359,8 +365,8 @@ namespace Slime
             [ReadOnly] public NativeArray<float4x4> GMatrix;
             [ReadOnly] public NativeHashMap<int3, int> GridLut;
             [ReadOnly] public NativeArray<int2> CellTable;
-            public int3 CellMin;
-            public int3 CellDims;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
             [ReadOnly] public NativeSlice<int3> Keys;
 
             [WriteOnly, NativeDisableParallelForRestriction]
@@ -379,11 +385,13 @@ namespace Slime
                 var blockTemp = new NativeArray<float>(PBF_Utils.GridSize, Allocator.Temp);
 
                 var offset = GridLut[block];
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
                 for (int z = -1; z < 3; ++z)
                 for (int y = -1; y < 3; ++y)
                 for (int x = -1; x < 3; ++x)
                 {
-                    int2 range = PBF_Utils.GetCellRange(blockMin + math.int3(x, y, z), CellMin, CellDims, CellTable);
+                    int2 range = PBF_Utils.GetCellRange(blockMin + math.int3(x, y, z), cellMin, cellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         Particle p = Ps[j];

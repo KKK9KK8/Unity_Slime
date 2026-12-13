@@ -367,8 +367,8 @@ namespace Slime
             [ReadOnly] public NativeArray<Particle> Particles;
             [ReadOnly] public NativeArray<float3> VelocityR;
             [ReadOnly] public NativeArray<int2> CellTable;
-            public int3 CellMin;
-            public int3 CellDims;
+            // read inside Execute: the last Simulate() call has completed the job that fills this
+            [ReadOnly] public NativeArray<int3> CellBounds;
             [ReadOnly] public NativeList<ParticleController> Controllers;
             public NativeArray<Bubble> BubblesBuffer;
             public float ViscosityStrength;
@@ -395,13 +395,15 @@ namespace Slime
                 // }
                 
                 int3 coord = PBF_Utils.GetCoord(pos);
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
                 float3 viscosityVel = float3.zero;
                 float rho = 0;
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         float3 dir = pos - Particles[j].Position;

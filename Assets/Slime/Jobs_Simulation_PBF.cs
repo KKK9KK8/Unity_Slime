@@ -189,7 +189,7 @@ namespace Slime
                 }
 
                 CellBounds[0] = min;
-                CellBounds[1] = math.clamp(max - min + 1, 1, CellTableCap);
+                CellBounds[1] = math.clamp(max - min + 1, 1, PBF_Utils.CellTableCap);
             }
         }
 
@@ -293,14 +293,16 @@ namespace Slime
         {
             [ReadOnly] public NativeArray<float3> PosPredict;
             [ReadOnly] public NativeArray<int2> CellTable;
-            public int3 CellMin;
-            public int3 CellDims;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
             [WriteOnly] public NativeArray<float> Lambda;
 
             public void Execute(int i)
             {
                 float3 pos = PosPredict[i];
                 int3 coord = PBF_Utils.GetCoord(pos);
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
                 float rho = 0.0f;
                 float3 grad_i = float3.zero;
                 float sigmaGrad = 0.0f;
@@ -308,7 +310,7 @@ namespace Slime
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         if (i == j)
@@ -338,8 +340,8 @@ namespace Slime
             [ReadOnly] public NativeArray<float3> PosPredict;
             [ReadOnly] public NativeArray<float> Lambda;
             [ReadOnly] public NativeArray<int2> CellTable;
-            public int3 CellMin;
-            public int3 CellDims;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
             [WriteOnly] public NativeArray<Particle> PsNew;
             private const float TensileDq = 0.25f * PBF_Utils.h;
             private const float TensileK = 0.1f;
@@ -353,11 +355,13 @@ namespace Slime
 
                 float lambda = Lambda[i];
                 int3 coord = PBF_Utils.GetCoord(position);
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         if (i == j)
@@ -430,8 +434,8 @@ namespace Slime
             [ReadOnly] public NativeArray<float3> PosPredict;
             [ReadOnly] public NativeArray<float3> VelocityR;
             [ReadOnly] public NativeArray<int2> CellTable;
-            public int3 CellMin;
-            public int3 CellDims;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
             [WriteOnly] public NativeArray<float3> VelocityW;
             public float ViscosityStrength;
 
@@ -439,13 +443,15 @@ namespace Slime
             {
                 float3 pos = PosPredict[i];
                 int3 coord = PBF_Utils.GetCoord(pos);
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
                 float3 viscosityForce = float3.zero;
                 float3 vel = VelocityR[i];
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         if (i == j)
