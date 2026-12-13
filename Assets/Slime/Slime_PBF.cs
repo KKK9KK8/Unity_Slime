@@ -777,7 +777,7 @@ namespace Slime
             //     _velocityY = new float3(0, 3, 0);
             // else
             //     _velocityY = pos.y > 1e-5f ? _velocityY + new float3(0, -5f, 0) * Time.deltaTime : float3.zero;
-            _velocity = trans.GetComponent<Rigidbody>().velocity;
+            _velocity = trans.GetComponent<Rigidbody>().linearVelocity;
             // pos += _velocity * Time.deltaTime;
             // pos.y = Mathf.Max(0, pos.y);
             // trans.position = pos;

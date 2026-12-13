@@ -1,0 +1,48 @@
+# Unity 生成的目录
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+/[Pp]rofilerCaptures/
+
+# IDE 与工具
+.vs/
+.vscode/
+.idea/
+*.csproj
+*.sln
+*.unityproj
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.opendb
+*.VC.db
+
+# 编译与调试产物
+*.pdb
+*.mdb
+
+# 打包产物
+*.apk
+*.aab
+*.app
+*.unitypackage
+
+# Asset Store 工具
+/[Aa]ssets/AssetStoreTools*
+/[Aa]ssets/Plugins/Editor/JetBrains*
+
+# 系统与日志
+sysinfo.txt
+crashlytics-build.properties
+*.log
+
+# WorkBuddy 本地工作数据（会话记录、文件备份）
+/.workbuddy/
