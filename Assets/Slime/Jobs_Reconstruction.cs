@@ -31,8 +31,10 @@ namespace Slime
         [BurstCompile]
         public struct ComputeMeanPosJob : IJobParallelFor
         {
-            [ReadOnly] public NativeHashMap<int, int2> Lut;
             [ReadOnly] public NativeArray<Particle> Ps;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            public int3 CellMin;
+            public int3 CellDims;
 
             [WriteOnly] public NativeArray<Particle> MeanPos;
 
@@ -47,9 +49,7 @@ namespace Slime
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int key = PBF_Utils.GetKey(coord + math.int3(dx, dy, dz));
-                    if (!Lut.ContainsKey(key)) continue;
-                    int2 range = Lut[key];
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         float3 neighborPos = Ps[j].Position;
@@ -71,9 +71,11 @@ namespace Slime
         [BurstCompile]
         public struct ComputeCovarianceJob : IJobParallelFor
         {
-            [ReadOnly] public NativeHashMap<int, int2> Lut;
             [ReadOnly] public NativeArray<Particle> Ps;
             [ReadOnly] public NativeArray<Particle> MeanPos;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            public int3 CellMin;
+            public int3 CellDims;
 
             [WriteOnly] public NativeArray<float4x4> GMatrix;
 
@@ -90,9 +92,7 @@ namespace Slime
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int key = PBF_Utils.GetKey(coord + math.int3(dx, dy, dz));
-                    if (!Lut.ContainsKey(key)) continue;
-                    int2 range = Lut[key];
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         float3 neighborPos = Ps[j].Position;
@@ -149,6 +149,8 @@ namespace Slime
         [BurstCompile]
         public struct AllocateBlockJob : IJob
         {
+            // Hash-sorted (hash, particleIndex) pairs; all particles of one cell form one run
+            [ReadOnly] public NativeArray<int2> Hashes;
             [ReadOnly] public NativeArray<Particle> Ps;
             public NativeHashMap<int3, int> GridLut;
             public float3 MinPos;
@@ -156,11 +158,20 @@ namespace Slime
             public void Execute()
             {
                 int ptr = 0;
-                foreach (var p in Ps)
+                int runStart = 0;
+                for (int i = 1; i <= Hashes.Length; ++i)
                 {
-                    int3 coord = (int3)math.floor((p.Position - MinPos) / PBF_Utils.CellSize);
-                    int3 blockMin = (coord - 2) >> 2;
-                    int3 blockMax = (coord + 2) >> 2;
+                    // only the first particle of each cell run allocates the block range
+                    if (i < Hashes.Length && Hashes[i].x == Hashes[i - 1].x) continue;
+
+                    float3 position = Ps[Hashes[runStart].y].Position;
+                    runStart = i;
+
+                    // MinPos is a multiple of h, so every particle of one h-cell lands in
+                    // relative cell cellLow or cellLow + 1; cover both like the per-particle version did
+                    int3 cellLow = (int3)math.floor((position - MinPos) / PBF_Utils.CellSize);
+                    int3 blockMin = (cellLow - 2) >> 2;
+                    int3 blockMax = (cellLow + 1 + 2) >> 2;
                     for (int bz = blockMin.z; bz <= blockMax.z; ++bz)
                     for (int by = blockMin.y; by <= blockMax.y; ++by)
                     for (int bx = blockMin.x; bx <= blockMax.x; ++bx)
@@ -212,7 +223,9 @@ namespace Slime
             [ReadOnly] public NativeArray<Particle> Ps;
             [ReadOnly] public NativeArray<float4x4> GMatrix;
             [ReadOnly] public NativeHashMap<int3, int> GridLut;
-            [ReadOnly] public NativeHashMap<int, int2> ParticleLut;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            public int3 CellMin;
+            public int3 CellDims;
             [ReadOnly] public NativeSlice<int4> ColorKeys;
             [NativeDisableParallelForRestriction] public NativeArray<float> Grid;
             public bool UseAnisotropic;
@@ -231,10 +244,7 @@ namespace Slime
                 for (int y = blockMin.y; y <= blockMax.y; ++y)
                 for (int x = blockMin.x; x <= blockMax.x; ++x)
                 {
-                    int coordIdx = PBF_Utils.GetKey(new int3(x, y, z));
-                    if (!ParticleLut.ContainsKey(coordIdx))
-                        continue;
-                    int2 range = ParticleLut[coordIdx];
+                    int2 range = PBF_Utils.GetCellRange(new int3(x, y, z), CellMin, CellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         Particle p = Ps[j];
@@ -348,7 +358,9 @@ namespace Slime
             [ReadOnly] public NativeArray<Particle> Ps;
             [ReadOnly] public NativeArray<float4x4> GMatrix;
             [ReadOnly] public NativeHashMap<int3, int> GridLut;
-            [ReadOnly] public NativeHashMap<int, int2> ParticleLut;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            public int3 CellMin;
+            public int3 CellDims;
             [ReadOnly] public NativeSlice<int3> Keys;
 
             [WriteOnly, NativeDisableParallelForRestriction]
@@ -371,10 +383,7 @@ namespace Slime
                 for (int y = -1; y < 3; ++y)
                 for (int x = -1; x < 3; ++x)
                 {
-                    int key = PBF_Utils.GetKey(blockMin + math.int3(x, y, z));
-                    if (!ParticleLut.ContainsKey(key))
-                        continue;
-                    int2 range = ParticleLut[key];
+                    int2 range = PBF_Utils.GetCellRange(blockMin + math.int3(x, y, z), CellMin, CellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         Particle p = Ps[j];

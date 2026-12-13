@@ -52,14 +52,26 @@ namespace Slime
                 for (int i = 0; i < Keys.Length; i++)
                 {
                     int3 key = Keys[i];
+                    // one block offset lookup per block instead of one hash probe per cell
+                    int blockOffset = GridLut[key];
                     for (int j = 0; j < 64; j++)
                     {
-                        var coord = key * 4 + GetLocalCoord(j);
-                        stack.Add(coord);
+                        int seedIndex = blockOffset + j;
+                        if (!IsIdxValid(seedIndex, visited))
+                            continue;
 
-                        float3 posSum = float3.zero;
+                        int3 coord = key * 4 + GetLocalCoord(j);
                         int id = Components.Length;
                         Component c = new Component(id);
+
+                        c = Visit(coord, seedIndex, id, c);
+
+                        stack.Add(coord + off.xyy);
+                        stack.Add(coord - off.xyy);
+                        stack.Add(coord + off.yxy);
+                        stack.Add(coord - off.yxy);
+                        stack.Add(coord + off.yyx);
+                        stack.Add(coord - off.yyx);
 
                         while (stack.Length > 0)
                         {
@@ -67,12 +79,7 @@ namespace Slime
                             stack.RemoveAtSwapBack(0);
                             if (!IsValid(cur, visited, out int index))
                                 continue;
-                            GridID[index] = id;
-                            c.CellCount++;
-                            float3 cellCenter = (float3)cur + 0.5f;
-                            posSum += cellCenter;
-                            c.BoundsMin = math.min(c.BoundsMin, cellCenter);
-                            c.BoundsMax = math.max(c.BoundsMax, cellCenter);
+                            c = Visit(cur, index, id, c);
 
                             stack.Add(cur + off.xyy);
                             stack.Add(cur - off.xyy);
@@ -94,14 +101,25 @@ namespace Slime
                 visited.Dispose();
             }
 
+            private Component Visit(int3 coord, int index, int id, Component c)
+            {
+                GridID[index] = id;
+                c.CellCount++;
+                float3 cellCenter = (float3)coord + 0.5f;
+                c.BoundsMin = math.min(c.BoundsMin, cellCenter);
+                c.BoundsMax = math.max(c.BoundsMax, cellCenter);
+                return c;
+            }
+
             private bool IsValid(int3 coord, NativeArray<bool> visited, out int index)
             {
                 int3 key = coord >> 2;
-                index = 0;
-                if (!GridLut.ContainsKey(key)) return false;
-                int offset = GridLut[key];
-                int localIndex = GetLocalIndex(coord & 3);
-                index = localIndex + offset;
+                if (!GridLut.TryGetValue(key, out int offset))
+                {
+                    index = 0;
+                    return false;
+                }
+                index = GetLocalIndex(coord & 3) + offset;
                 return IsIdxValid(index, visited);
             }
 
@@ -346,9 +364,11 @@ namespace Slime
         [BurstCompile]
         public struct BubblesViscosityJob : IJobParallelFor
         {
-            [ReadOnly] public NativeHashMap<int, int2> Lut;
             [ReadOnly] public NativeArray<Particle> Particles;
             [ReadOnly] public NativeArray<float3> VelocityR;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            public int3 CellMin;
+            public int3 CellDims;
             [ReadOnly] public NativeList<ParticleController> Controllers;
             public NativeArray<Bubble> BubblesBuffer;
             public float ViscosityStrength;
@@ -381,9 +401,7 @@ namespace Slime
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int key = PBF_Utils.GetKey(coord + math.int3(dx, dy, dz));
-                    if (!Lut.ContainsKey(key)) continue;
-                    int2 range = Lut[key];
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         float3 dir = pos - Particles[j].Position;

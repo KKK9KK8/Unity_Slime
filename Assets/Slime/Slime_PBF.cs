@@ -33,6 +33,10 @@ namespace Slime
         [SerializeField, Range(-10, 10)] private float gravity = -5f;
         [SerializeField, Range(0, 5)] private float threshold = 1f;
         [SerializeField] private bool useAnisotropic = true;
+
+        [Tooltip("How many FixedUpdate ticks between two connected-component passes. 1 = every tick.")]
+        [SerializeField, Min(1)] private int ccaInterval = 1;
+        private int _ccaTick;
         
         [SerializeField] private Mesh faceMesh;
         [SerializeField] private Material faceMat;
@@ -60,7 +64,8 @@ namespace Slime
         private NativeArray<float> _lambdaBuffer;
         private NativeArray<float3> _velocityBuffer;
         private NativeArray<float3> _velocityTempBuffer;
-        private NativeHashMap<int, int2> _lut;
+        private NativeArray<int2> _cellTable;
+        private NativeArray<int3> _cellBounds;
         private NativeArray<int2> _hashes;
         private NativeArray<float4x4> _covBuffer;
         private NativeArray<MyBoxCollider> _colliderBuffer;
@@ -149,7 +154,9 @@ namespace Slime
                 _bubblesPoolBuffer.Add(i);
             }
 
-            _lut = new NativeHashMap<int, int2>(particleNum, Allocator.Persistent);
+            _cellTable = new NativeArray<int2>(
+                PBF_Utils.CellTableCap * PBF_Utils.CellTableCap * PBF_Utils.CellTableCap, Allocator.Persistent);
+            _cellBounds = new NativeArray<int3>(2, Allocator.Persistent);
             _hashes = new NativeArray<int2>(particleNum, Allocator.Persistent);
             
             _componentsBuffer = new NativeList<Effects.Component>(16, Allocator.Persistent);
@@ -198,7 +205,8 @@ namespace Slime
         {
             if (_particles.IsCreated) _particles.Dispose();
             if (_particlesTemp.IsCreated) _particlesTemp.Dispose();
-            if (_lut.IsCreated) _lut.Dispose();
+            if (_cellTable.IsCreated) _cellTable.Dispose();
+            if (_cellBounds.IsCreated) _cellBounds.Dispose();
             if (_hashes.IsCreated) _hashes.Dispose();
             if (_posPredict.IsCreated) _posPredict.Dispose();
             if (_posOld.IsCreated) _posOld.Dispose();
@@ -295,19 +303,23 @@ namespace Slime
 
             var handle = new Reconstruction.ComputeMeanPosJob
             {
-                Lut = _lut,
                 Ps = _particles,
                 MeanPos = _particlesTemp,
+                CellTable = _cellTable,
+                CellMin = _cellBounds[0],
+                CellDims = _cellBounds[1],
             }.Schedule(_particles.Length, batchCount);
 
             if (useAnisotropic)
             {
                 handle = new Reconstruction.ComputeCovarianceJob
                 {
-                    Lut = _lut,
                     Ps = _particles,
                     MeanPos = _particlesTemp,
                     GMatrix = _covBuffer,
+                    CellTable = _cellTable,
+                    CellMin = _cellBounds[0],
+                    CellDims = _cellBounds[1],
                 }.Schedule(_particles.Length, batchCount, handle);
             }
 
@@ -333,6 +345,7 @@ namespace Slime
 
             handle = new Reconstruction.AllocateBlockJob()
             {
+                Hashes = _hashes,
                 Ps = _particlesTemp,
                 GridLut = _gridLut,
                 MinPos = minPos,
@@ -370,12 +383,14 @@ namespace Slime
                 int count = slice.y - slice.x;
                 handle = new Reconstruction.DensitySplatColoredJob()
                 {
-                    ParticleLut = _lut,
                     ColorKeys = _blockBuffer.Slice(slice.x, count),
                     Ps = _particlesTemp,
                     GMatrix = _covBuffer,
                     Grid = _gridBuffer,
                     GridLut = _gridLut,
+                    CellTable = _cellTable,
+                    CellMin = _cellBounds[0],
+                    CellDims = _cellBounds[1],
                     MinPos = minPos,
                     UseAnisotropic = useAnisotropic,
                 }.Schedule(count, count, handle);
@@ -387,7 +402,9 @@ namespace Slime
                 GMatrix = _covBuffer,
                 GridLut = _gridLut,
                 Grid = _gridBuffer,
-                ParticleLut = _lut,
+                CellTable = _cellTable,
+                CellMin = _cellBounds[0],
+                CellDims = _cellBounds[1],
                 Keys = keys,
                 UseAnisotropic = useAnisotropic,
                 MinPos = minPos,
@@ -413,26 +430,31 @@ namespace Slime
             Profiler.EndSample();
             
             Profiler.BeginSample("CCA");
-            _componentsBuffer.Clear();
-            handle = new Effects.ConnectComponentBlockJob()
+            _ccaTick++;
+            if (_ccaInterval <= 1 || _ccaTick % _ccaInterval == 0)
             {
-                Keys = keys,
-                Grid = _gridBuffer,
-                GridLut = _gridLut,
-                Components = _componentsBuffer,
-                GridID = _gridIDBuffer,
-                Threshold = 1e-4f,
-            }.Schedule();
-            
-            handle = new Effects.ParticleIDJob()
-            {
-                GridLut = _gridLut,
-                GridID = _gridIDBuffer,
-                Particles = _particles,
-                MinPos = minPos,
-            }.Schedule(_particles.Length, batchCount, handle);
-            
-            handle.Complete();
+                _componentsBuffer.Clear();
+                handle = new Effects.ConnectComponentBlockJob()
+                {
+                    Keys = keys,
+                    Grid = _gridBuffer,
+                    GridLut = _gridLut,
+                    Components = _componentsBuffer,
+                    GridID = _gridIDBuffer,
+                    Threshold = 1e-4f,
+                }.Schedule(handle);
+
+                handle = new Effects.ParticleIDJob()
+                {
+                    GridLut = _gridLut,
+                    GridID = _gridIDBuffer,
+                    Particles = _particles,
+                    MinPos = minPos,
+                }.Schedule(_particles.Length, batchCount, handle);
+
+                handle.Complete();
+            }
+
             Profiler.EndSample();
 
             keys.Dispose();
@@ -440,31 +462,39 @@ namespace Slime
 
         private void Simulate()
         {
-            _lut.Clear();
-            new Simulation_PBF.ApplyForceJob
+            // one dependency chain, synced once at the end
+            var handle = new Simulation_PBF.ApplyForceJob
             {
                 Ps = _particles,
                 Velocity = _velocityBuffer,
                 PsNew = _particlesTemp,
                 Controllers = _controllerBuffer,
                 Gravity = new float3(0, gravity, 0),
-            }.Schedule(_particles.Length, batchCount).Complete();
+            }.Schedule(_particles.Length, batchCount);
 
-            new Simulation_PBF.HashJob
+            handle = new Simulation_PBF.CalcCellBoundsJob
+            {
+                Ps = _particlesTemp,
+                CellBounds = _cellBounds,
+            }.Schedule(handle);
+
+            handle = new Simulation_PBF.HashJob
             {
                 Ps = _particlesTemp,
                 Hashes = _hashes,
-            }.Schedule(_particles.Length, batchCount).Complete();
+            }.Schedule(_particles.Length, batchCount, handle);
 
-            _hashes.SortJob(new PBF_Utils.Int2Comparer()).Schedule().Complete();
+            handle = _hashes.SortJob(new PBF_Utils.Int2Comparer()).Schedule(handle);
 
-            new Simulation_PBF.BuildLutJob
+            handle = new Simulation_PBF.BuildCellTableJob
             {
                 Hashes = _hashes,
-                Lut = _lut
-            }.Schedule().Complete();
+                Ps = _particlesTemp,
+                CellBounds = _cellBounds,
+                CellTable = _cellTable,
+            }.Schedule(handle);
 
-            new Simulation_PBF.ShuffleJob
+            handle = new Simulation_PBF.ShuffleJob
             {
                 Hashes = _hashes,
                 PsRaw = _particles,
@@ -473,39 +503,47 @@ namespace Slime
                 PosOld = _posOld,
                 PosPredict = _posPredict,
                 VelocityOut = _velocityTempBuffer,
-            }.Schedule(_particles.Length, batchCount).Complete();
+            }.Schedule(_particles.Length, batchCount, handle);
 
-            new Simulation_PBF.ComputeLambdaJob
+            handle = new Simulation_PBF.ComputeLambdaJob
             {
-                Lut = _lut,
+                CellTable = _cellTable,
+                CellMin = _cellBounds[0],
+                CellDims = _cellBounds[1],
                 PosPredict = _posPredict,
                 Lambda = _lambdaBuffer,
-            }.Schedule(_particles.Length, batchCount).Complete();
+            }.Schedule(_particles.Length, batchCount, handle);
 
-            new Simulation_PBF.ComputeDeltaPosJob
+            handle = new Simulation_PBF.ComputeDeltaPosJob
             {
-                Lut = _lut,
+                CellTable = _cellTable,
+                CellMin = _cellBounds[0],
+                CellDims = _cellBounds[1],
                 PosPredict = _posPredict,
                 Lambda = _lambdaBuffer,
                 PsNew = _particles,
-            }.Schedule(_particles.Length, batchCount).Complete();
+            }.Schedule(_particles.Length, batchCount, handle);
 
-            new Simulation_PBF.UpdateJob
+            handle = new Simulation_PBF.UpdateJob
             {
                 Ps = _particles,
                 PosOld = _posOld,
                 Colliders = _colliderBuffer,
                 Velocity = _velocityTempBuffer,
-            }.Schedule(_particles.Length, batchCount).Complete();
+            }.Schedule(_particles.Length, batchCount, handle);
 
-            new Simulation_PBF.ApplyViscosityJob
+            handle = new Simulation_PBF.ApplyViscosityJob
             {
-                Lut = _lut,
+                CellTable = _cellTable,
+                CellMin = _cellBounds[0],
+                CellDims = _cellBounds[1],
                 PosPredict = _posPredict,
                 VelocityR = _velocityTempBuffer,
                 VelocityW = _velocityBuffer,
                 ViscosityStrength = viscosityStrength,
-            }.Schedule(_particles.Length, batchCount).Complete();
+            }.Schedule(_particles.Length, batchCount, handle);
+
+            handle.Complete();
         }
 
         private void Control()
@@ -728,7 +766,9 @@ namespace Slime
 
             handle = new Effects.BubblesViscosityJob()
             {
-                Lut = _lut,
+                CellTable = _cellTable,
+                CellMin = _cellBounds[0],
+                CellDims = _cellBounds[1],
                 Particles = _particles,
                 VelocityR = _velocityBuffer,
                 BubblesBuffer = _bubblesBuffer,

@@ -64,9 +64,29 @@ namespace Slime
             }
         }
 
+        public const int CellTableCap = 64;
+
         public static int3 GetCoord(float3 pos)
         {
             return (int3)math.floor(pos / h);
+        }
+
+        public static int CellTableIndex(int3 cell, int3 cellMin, int3 cellDims)
+        {
+            int3 local = cell - cellMin;
+            if (math.any(local >= cellDims))
+                local %= cellDims;
+            return local.x + cellDims.x * (local.y + cellDims.y * local.z);
+        }
+
+        public static int2 GetCellRange(int3 cell, int3 cellMin, int3 cellDims, NativeArray<int2> cellTable)
+        {
+            int3 local = cell - cellMin;
+            if (math.any(local < 0))
+                return int2.zero;
+            if (math.any(local >= cellDims))
+                local %= cellDims;
+            return cellTable[local.x + cellDims.x * (local.y + cellDims.y * local.z)];
         }
     
         private const float KernelPoly6 = 315 / (64 * math.PI * h2 * h2 * h2 * h2 * h);
@@ -150,24 +170,64 @@ namespace Slime
         }
 
         [BurstCompile]
-        public struct BuildLutJob : IJob
+        public struct CalcCellBoundsJob : IJob
         {
-            [ReadOnly] public NativeArray<int2> Hashes;
-            public NativeHashMap<int, int2> Lut;
+            [ReadOnly] public NativeArray<Particle> Ps;
+
+            // [0] = min occupied cell coord, [1] = table dims per axis (span clamped to CellTableCap)
+            [WriteOnly] public NativeArray<int3> CellBounds;
 
             public void Execute()
             {
-                int currentKey = Hashes[0].x;
-                int start = 0;
-                for (int i = 1; i < Hashes.Length; ++i)
+                int3 min = math.int3(int.MaxValue);
+                int3 max = math.int3(int.MinValue);
+                for (int i = 0; i < Ps.Length; ++i)
                 {
-                    if (Hashes[i].x == currentKey) continue;
-                    Lut.TryAdd(currentKey, new int2(start, i));
-                    currentKey = Hashes[i].x;
-                    start = i;
+                    int3 coord = PBF_Utils.GetCoord(Ps[i].Position);
+                    min = math.min(min, coord);
+                    max = math.max(max, coord);
                 }
 
-                Lut.TryAdd(currentKey, new int2(start, Hashes.Length));
+                CellBounds[0] = min;
+                CellBounds[1] = math.clamp(max - min + 1, 1, CellTableCap);
+            }
+        }
+
+        [BurstCompile]
+        public struct BuildCellTableJob : IJob
+        {
+            [ReadOnly] public NativeArray<int2> Hashes;
+            [ReadOnly] public NativeArray<Particle> Ps;
+            [ReadOnly] public NativeArray<int3> CellBounds;
+
+            // Dense table: cell coord -> [start, end) into the hash-sorted index order.
+            // Empty cells hold int2.zero. Index with PBF_Utils.CellTableIndex / GetCellRange.
+            [WriteOnly] public NativeArray<int2> CellTable;
+
+            public void Execute()
+            {
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
+                int count = cellDims.x * cellDims.y * cellDims.z;
+                for (int i = 0; i < count; ++i)
+                    CellTable[i] = int2.zero;
+
+                int currentKey = Hashes[0].x;
+                int start = 0;
+                for (int i = 1; i <= Hashes.Length; ++i)
+                {
+                    if (i < Hashes.Length && Hashes[i].x == currentKey) continue;
+
+                    // every particle in a run shares one cell, so the first one locates it
+                    int3 coord = PBF_Utils.GetCoord(Ps[Hashes[start].y].Position);
+                    CellTable[PBF_Utils.CellTableIndex(coord, cellMin, cellDims)] = new int2(start, i);
+
+                    if (i < Hashes.Length)
+                    {
+                        currentKey = Hashes[i].x;
+                        start = i;
+                    }
+                }
             }
         }
 
@@ -231,8 +291,10 @@ namespace Slime
         [BurstCompile]
         public struct ComputeLambdaJob : IJobParallelFor
         {
-            [ReadOnly] public NativeHashMap<int, int2> Lut;
             [ReadOnly] public NativeArray<float3> PosPredict;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            public int3 CellMin;
+            public int3 CellDims;
             [WriteOnly] public NativeArray<float> Lambda;
 
             public void Execute(int i)
@@ -246,9 +308,7 @@ namespace Slime
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int key = PBF_Utils.GetKey(coord + math.int3(dx, dy, dz));
-                    if (!Lut.ContainsKey(key)) continue;
-                    int2 range = Lut[key];
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         if (i == j)
@@ -275,9 +335,11 @@ namespace Slime
         [BurstCompile]
         public struct ComputeDeltaPosJob : IJobParallelFor
         {
-            [ReadOnly] public NativeHashMap<int, int2> Lut;
             [ReadOnly] public NativeArray<float3> PosPredict;
             [ReadOnly] public NativeArray<float> Lambda;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            public int3 CellMin;
+            public int3 CellDims;
             [WriteOnly] public NativeArray<Particle> PsNew;
             private const float TensileDq = 0.25f * PBF_Utils.h;
             private const float TensileK = 0.1f;
@@ -295,9 +357,7 @@ namespace Slime
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int key = PBF_Utils.GetKey(coord + math.int3(dx, dy, dz));
-                    if (!Lut.ContainsKey(key)) continue;
-                    int2 range = Lut[key];
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         if (i == j)
@@ -325,7 +385,7 @@ namespace Slime
             }
         }
 
-        // [BurstCompile]
+        [BurstCompile]
         public struct UpdateJob : IJobParallelFor
         {
             [ReadOnly] public NativeArray<MyBoxCollider> Colliders;
@@ -343,18 +403,18 @@ namespace Slime
                 // relativePos = math.select(relativePos, sign * BoundsExtent, toBoundary > BoundsExtent);
                 // p.Position = relativePos + BoundsCenter;
                 p.Position.y = math.max(1f, p.Position.y);
-                foreach (var box in Colliders)
+                for (int c = 0; c < Colliders.Length; c++)
                 {
+                    MyBoxCollider box = Colliders[c];
                     float3 dir = p.Position - box.Center;
                     float3 vec = math.abs(dir);
                     if (math.all(vec < box.Extent))
                     {
+                        // push out along the axis with the least overlap (lowest axis wins ties)
                         float3 remain = box.Extent - vec;
-                        bool3 pushAxis = new bool3(false, false, false);
-                        int axis = 0;
-                        if (remain.y < remain[axis]) axis = 1;
-                        if (remain.z < remain[axis]) axis = 2;
-                        pushAxis[axis] = true;
+                        bool pushX = remain.x <= remain.y && remain.x <= remain.z;
+                        bool pushY = !pushX && remain.y <= remain.z;
+                        bool3 pushAxis = new bool3(pushX, pushY, !pushX && !pushY);
                         p.Position = math.select(p.Position, box.Center + math.sign(dir) * box.Extent, pushAxis);
                     }
                 }
@@ -367,9 +427,11 @@ namespace Slime
         [BurstCompile]
         public struct ApplyViscosityJob : IJobParallelFor
         {
-            [ReadOnly] public NativeHashMap<int, int2> Lut;
             [ReadOnly] public NativeArray<float3> PosPredict;
             [ReadOnly] public NativeArray<float3> VelocityR;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            public int3 CellMin;
+            public int3 CellDims;
             [WriteOnly] public NativeArray<float3> VelocityW;
             public float ViscosityStrength;
 
@@ -383,9 +445,7 @@ namespace Slime
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int key = PBF_Utils.GetKey(coord + math.int3(dx, dy, dz));
-                    if (!Lut.ContainsKey(key)) continue;
-                    int2 range = Lut[key];
+                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), CellMin, CellDims, CellTable);
                     for (int j = range.x; j < range.y; j++)
                     {
                         if (i == j)
