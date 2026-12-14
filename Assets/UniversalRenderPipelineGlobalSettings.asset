@@ -68,7 +68,22 @@ MonoBehaviour:
       - rid: 993958810498105379
       - rid: 993958810498105380
     m_RuntimeSettings:
-      m_List: []
+      m_List:
+      - rid: 993958810498105348
+      - rid: 993958810498105349
+      - rid: 993958810498105350
+      - rid: 993958810498105353
+      - rid: 993958810498105357
+      - rid: 993958810498105359
+      - rid: 993958810498105360
+      - rid: 993958810498105361
+      - rid: 993958810498105362
+      - rid: 993958810498105366
+      - rid: 993958810498105369
+      - rid: 993958810498105370
+      - rid: 993958810498105371
+      - rid: 993958810498105376
+      - rid: 993958810498105380
   m_AssetVersion: 10
   m_ObsoleteDefaultVolumeProfile: {fileID: 0}
   m_RenderingLayerNames:
@@ -133,7 +148,7 @@ MonoBehaviour:
       type: {class: RenderGraphSettings, ns: UnityEngine.Rendering.Universal, asm: Unity.RenderPipelines.Universal.Runtime}
       data:
         m_Version: 0
-        m_EnableRenderCompatibilityMode: 1
+        m_EnableRenderCompatibilityMode: 0
     - rid: 993958810498105350
       type: {class: UniversalRenderPipelineRuntimeShaders, ns: UnityEngine.Rendering.Universal,
         asm: Unity.RenderPipelines.Universal.Runtime}
@@ -421,7 +436,7 @@ MonoBehaviour:
       type: {class: RenderGraphGlobalSettings, ns: UnityEngine.Rendering, asm: Unity.RenderPipelines.Core.Runtime}
       data:
         m_version: 0
-        m_EnableCompilationCaching: 1
+        m_EnableCompilationCaching: 0
         m_EnableValidityChecks: 1
     - rid: 993958810498105370
       type: {class: VrsRenderPipelineRuntimeResources, ns: UnityEngine.Rendering,
