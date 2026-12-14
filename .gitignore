@@ -46,3 +46,6 @@ crashlytics-build.properties
 
 # WorkBuddy 本地工作数据（会话记录、文件备份）
 /.workbuddy/
+
+# WorkBuddy 生成的临时产物
+/output/

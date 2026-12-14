@@ -37,6 +37,9 @@ namespace Slime
             [ReadOnly] public NativeArray<int3> CellBounds;
 
             [WriteOnly] public NativeArray<Particle> MeanPos;
+            // Per particle: radius of the droplet added around it, 0 when it renders on its own.
+            [WriteOnly] public NativeArray<float> DropletRadius;
+            public float IsolatedDropletRadius;
 
             public void Execute(int i)
             {
@@ -47,6 +50,7 @@ namespace Slime
                 int3 cellDims = CellBounds[1];
                 float rho = 0.0f;
                 float3 posSum = float3.zero;
+                int neighbours = 0;
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
@@ -62,11 +66,17 @@ namespace Slime
                         float w = PBF_Utils.SmoothingKernelPoly6(r2);
                         rho += w;
                         posSum += neighborPos * w;
+                        if (r2 > 1e-10f) neighbours++;
                     }
                 }
 
                 p.Position = rho > 1e-5f ? posSum / rho : pos;
                 MeanPos[i] = p;
+
+                // A particle with fewer than three neighbours cannot lift the density field to the
+                // surface threshold by itself, so it gets a droplet that shrinks with each neighbour.
+                int missing = PBF_Utils.DropletNeighbours - neighbours;
+                DropletRadius[i] = missing > 0 ? IsolatedDropletRadius * missing / PBF_Utils.DropletNeighbours : 0f;
             }
         }
 
@@ -110,8 +120,10 @@ namespace Slime
                     }
                 }
 
-                cov = rho > 1e-5f ? cov / rho : float3x3.identity;
-                cov /= (cov.c0.x + cov.c1.y + cov.c2.z) / 3.0f;
+                // A lone (or twice stacked) particle has a zero covariance; dividing by its zero
+                // trace would give NaN, which silently drops all of its density from the splat
+                float trace = cov.c0.x + cov.c1.y + cov.c2.z;
+                cov = trace > 1e-8f ? cov * (3.0f / trace) : float3x3.identity;
                 Eigen.EVD_Jacobi(cov, out float3 lambda, out float3x3 V);
                 float3 lambdaClamped = 1.0f / math.max(lambda, 0.1f);
                 cov = math.mul(V,
@@ -137,24 +149,31 @@ namespace Slime
             }
         }
 
+        /// <summary>
+        /// Clears the blocks allocated this step. Their offsets are contiguous
+        /// (0 .. blockCount-1) * GridSize, so schedule with blockCount iterations; cells are only
+        /// ever read through GridLut, so unallocated space does not need clearing.
+        /// </summary>
         [BurstCompile]
         public struct ClearGridJob : IJobParallelFor
         {
-            [WriteOnly] public NativeArray<float> Grid;
-            [WriteOnly] public NativeArray<int> GridID;
+            [WriteOnly, NativeDisableParallelForRestriction] public NativeArray<float> Grid;
+            [WriteOnly, NativeDisableParallelForRestriction] public NativeArray<int> GridID;
 
             public void Execute(int i)
             {
-                Grid[i] = 0;
-                GridID[i] = -1;
+                int offset = i * PBF_Utils.GridSize;
+                for (int j = 0; j < PBF_Utils.GridSize; j++)
+                {
+                    Grid[offset + j] = 0;
+                    GridID[offset + j] = -1;
+                }
             }
         }
 
         [BurstCompile]
         public struct AllocateBlockJob : IJob
         {
-            // Hash-sorted (hash, particleIndex) pairs; all particles of one cell form one run
-            [ReadOnly] public NativeArray<int2> Hashes;
             [ReadOnly] public NativeArray<Particle> Ps;
             public NativeHashMap<int3, int> GridLut;
             public float3 MinPos;
@@ -162,28 +181,21 @@ namespace Slime
             public void Execute()
             {
                 int ptr = 0;
-                int runStart = 0;
-                for (int i = 1; i <= Hashes.Length; ++i)
+                for (int i = 0; i < Ps.Length; ++i)
                 {
-                    // only the first particle of each cell run allocates the block range
-                    if (i < Hashes.Length && Hashes[i].x == Hashes[i - 1].x) continue;
-
-                    float3 position = Ps[Hashes[runStart].y].Position;
-                    runStart = i;
-
-                    // MinPos is a multiple of h, so every particle of one h-cell lands in
-                    // relative cell cellLow or cellLow + 1; cover both like the per-particle version did
-                    int3 cellLow = (int3)math.floor((position - MinPos) / PBF_Utils.CellSize);
-                    int3 blockMin = (cellLow - 2) >> 2;
-                    int3 blockMax = (cellLow + 1 + 2) >> 2;
+                    // Splat writes the cells within 2 voxels (h) of the particle, so this is the exact
+                    // block range that can hold density. Per particle rather than per cell run: a run's
+                    // union needs up to 3 blocks per axis (27 per isolated particle), this needs 2 (8).
+                    int3 cell = (int3)math.floor((Ps[i].Position - MinPos) / PBF_Utils.CellSize);
+                    int3 blockMin = (cell - 2) >> 2;
+                    int3 blockMax = (cell + 2) >> 2;
                     for (int bz = blockMin.z; bz <= blockMax.z; ++bz)
                     for (int by = blockMin.y; by <= blockMax.y; ++by)
                     for (int bx = blockMin.x; bx <= blockMax.x; ++bx)
                     {
                         int3 key = new int3(bx, by, bz);
                         if (GridLut.ContainsKey(key)) continue;
-                        var offset = ptr * PBF_Utils.GridSize;
-                        GridLut.TryAdd(key, offset);
+                        GridLut.TryAdd(key, ptr * PBF_Utils.GridSize);
                         ptr++;
                     }
                 }
@@ -425,6 +437,69 @@ namespace Slime
             private int GetLocalIndex(int x, int y, int z)
             {
                 return (x & 3) + 4 * ((y & 3) + 4 * (z & 3));
+            }
+        }
+
+        /// <summary>
+        /// Adds a ball of density around every particle whose DropletRadius is positive. Their own
+        /// kernel peaks far below the surface threshold, so without this a fragment of one or two
+        /// particles is simulated but has no surface. Runs after the blur and writes both grids, and
+        /// the ball is scaled to Threshold, so its surface sits at DropletRadius for any threshold.
+        /// </summary>
+        [BurstCompile]
+        public struct DropletJob : IJobParallelFor
+        {
+            [ReadOnly] public NativeArray<Particle> Ps;
+            [ReadOnly] public NativeArray<float> DropletRadius;
+            [ReadOnly] public NativeHashMap<int3, int> GridLut;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
+            [ReadOnly] public NativeSlice<int3> Keys;
+
+            [NativeDisableParallelForRestriction] public NativeArray<float> Grid;
+            [NativeDisableParallelForRestriction] public NativeArray<float> BlurredGrid;
+
+            public float Threshold;
+            public float3 MinPos;
+
+            public void Execute(int i)
+            {
+                int3 block = Keys[i];
+                int3 firstCell = block * 2 + PBF_Utils.GetCoord(MinPos);
+                int offset = GridLut[block];
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
+
+                // same particle gather as DensityProjectionParallelJob: the cells touching this block
+                for (int z = -1; z < 3; ++z)
+                for (int y = -1; y < 3; ++y)
+                for (int x = -1; x < 3; ++x)
+                {
+                    int2 range = PBF_Utils.GetCellRange(firstCell + math.int3(x, y, z), cellMin, cellDims, CellTable);
+                    for (int j = range.x; j < range.y; j++)
+                    {
+                        float radius = DropletRadius[j];
+                        if (radius <= 0f) continue;
+
+                        // kernel shape, rescaled so the field equals Threshold at exactly `radius`
+                        float edge = 1f - radius * radius / PBF_Utils.h2;
+                        float norm = Threshold / (edge * edge * edge);
+                        float3 relativePos = Ps[j].Position - MinPos;
+
+                        for (int c = 0; c < PBF_Utils.GridSize; c++)
+                        {
+                            int3 coord = (block << 2) + new int3(c & 3, (c >> 2) & 3, (c >> 4) & 3);
+                            float3 dir = (0.5f + (float3)coord) * PBF_Utils.CellSize - relativePos;
+                            float v = 1f - math.lengthsq(dir) / PBF_Utils.h2;
+                            if (v <= 0f) continue;
+
+                            float density = norm * v * v * v;
+                            Grid[offset + c] += density;
+                            BlurredGrid[offset + c] += density;
+                        }
+                    }
+                }
             }
         }
 

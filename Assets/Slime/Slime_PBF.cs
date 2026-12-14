@@ -4,6 +4,7 @@ using Unity.Jobs;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Profiling;
+using Probe = Slime.RuntimePerfProbe;
 
 namespace Slime
 {
@@ -33,6 +34,10 @@ namespace Slime
         [SerializeField, Range(-10, 10)] private float gravity = -5f;
         [SerializeField, Range(0, 5)] private float threshold = 1f;
         [SerializeField] private bool useAnisotropic = true;
+
+        [Tooltip("Radius of the droplet drawn around a particle with no neighbours, in simulation units " +
+                 "(rest particle spacing is about 0.76). Shrinks with each neighbour; needs at least two.")]
+        [SerializeField, Range(0.25f, 0.9f)] private float dropletRadius = 0.6f;
 
         [Tooltip("How many FixedUpdate ticks between two connected-component passes. 1 = every tick.")]
         [SerializeField, Min(1)] private int ccaInterval = 1;
@@ -68,9 +73,11 @@ namespace Slime
         private NativeArray<int3> _cellBounds;
         private NativeArray<int2> _hashes;
         private NativeArray<float4x4> _covBuffer;
+        private NativeArray<float> _dropletRadiusBuffer;
         private NativeArray<MyBoxCollider> _colliderBuffer;
         
         private NativeArray<float3> _boundsBuffer;
+        private int _gridCapacity;
         private NativeArray<float> _gridBuffer;
         private NativeArray<float> _gridTempBuffer;
         private NativeHashMap<int3, int> _gridLut;
@@ -136,11 +143,16 @@ namespace Slime
             _velocityBuffer = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _velocityTempBuffer = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _boundsBuffer = new NativeArray<float3>(2, Allocator.Persistent);
-            _gridBuffer = new NativeArray<float>(PBF_Utils.GridSize * PBF_Utils.GridNum, Allocator.Persistent);
-            _gridTempBuffer = new NativeArray<float>(PBF_Utils.GridSize * PBF_Utils.GridNum, Allocator.Persistent);
+            // Blocks are discovered at runtime and can exceed GridNum (spread-out or split slime),
+            // so the dense buffers grow on demand; GridNum is only the starting size.
+            _gridCapacity = PBF_Utils.GridNum;
+            int gridCells = PBF_Utils.GridSize * _gridCapacity;
+            _gridBuffer = new NativeArray<float>(gridCells, Allocator.Persistent);
+            _gridTempBuffer = new NativeArray<float>(gridCells, Allocator.Persistent);
             _gridLut = new NativeHashMap<int3, int>(PBF_Utils.GridNum, Allocator.Persistent);
             _covBuffer = new NativeArray<float4x4>(particleNum, Allocator.Persistent);
-            _blockBuffer = new NativeArray<int4>(PBF_Utils.GridNum, Allocator.Persistent);
+            _dropletRadiusBuffer = new NativeArray<float>(particleNum, Allocator.Persistent);
+            _blockBuffer = new NativeArray<int4>(_gridCapacity, Allocator.Persistent);
             _blockColorBuffer = new NativeArray<int>(9, Allocator.Persistent);
             
             _bubblesBuffer  = new NativeArray<Effects.Bubble>(PBF_Utils.BubblesCount, Allocator.Persistent);
@@ -160,7 +172,7 @@ namespace Slime
             _hashes = new NativeArray<int2>(particleNum, Allocator.Persistent);
             
             _componentsBuffer = new NativeList<Effects.Component>(16, Allocator.Persistent);
-            _gridIDBuffer = new NativeArray<int>(PBF_Utils.GridSize * PBF_Utils.GridNum, Allocator.Persistent);
+            _gridIDBuffer = new NativeArray<int>(gridCells, Allocator.Persistent);
             _controllerBuffer = new NativeList<ParticleController>(16, Allocator.Persistent);
             _controllerBuffer.Add(new ParticleController
             {
@@ -217,6 +229,7 @@ namespace Slime
             if (_gridBuffer.IsCreated) _gridBuffer.Dispose();
             if (_gridTempBuffer.IsCreated) _gridTempBuffer.Dispose();
             if (_covBuffer.IsCreated) _covBuffer.Dispose();
+            if (_dropletRadiusBuffer.IsCreated) _dropletRadiusBuffer.Dispose();
             if (_gridLut.IsCreated) _gridLut.Dispose();
             if (_blockBuffer.IsCreated) _blockBuffer.Dispose();
             if (_blockColorBuffer.IsCreated) _blockColorBuffer.Dispose();
@@ -267,18 +280,27 @@ namespace Slime
 
         private void FixedUpdate()
         {
+            Probe.BeginFixedStep();
+            Probe.Begin(PerfStage.FixedTotal);
+
             for (int i = 0; i < 2; i++)
             {
                 Profiler.BeginSample("Simulate");
+                Probe.Begin(PerfStage.Simulate);
                 Simulate();
+                Probe.End(PerfStage.Simulate);
                 Profiler.EndSample();
             }
 
             Surface();
             
+            Probe.Begin(PerfStage.Control);
             Control();
+            Probe.End(PerfStage.Control);
             
+            Probe.Begin(PerfStage.Bubbles);
             Bubbles();
+            Probe.End(PerfStage.Bubbles);
             
             bubblesNum = PBF_Utils.BubblesCount - _bubblesPoolBuffer.Length;
             
@@ -295,16 +317,23 @@ namespace Slime
                 min = minPos * PBF_Utils.Scale,
                 max = maxPos * PBF_Utils.Scale
             };
+
+            Probe.End(PerfStage.FixedTotal);
         }
 
         private void Surface()
         {
+            Probe.Begin(PerfStage.SurfaceTotal);
+
             Profiler.BeginSample("Render");
+            Probe.Begin(PerfStage.Render);
 
             var handle = new Reconstruction.ComputeMeanPosJob
             {
                 Ps = _particles,
                 MeanPos = _particlesTemp,
+                DropletRadius = _dropletRadiusBuffer,
+                IsolatedDropletRadius = dropletRadius,
                 CellTable = _cellTable,
                 CellBounds = _cellBounds,
             }.Schedule(_particles.Length, batchCount);
@@ -328,6 +357,7 @@ namespace Slime
             }.Schedule(handle).Complete();
 
             Profiler.EndSample();
+            Probe.End(PerfStage.Render);
 
             _gridLut.Clear();
             float blockSize = PBF_Utils.CellSize * 4;
@@ -335,23 +365,26 @@ namespace Slime
             maxPos = math.ceil(_boundsBuffer[1] / blockSize) * blockSize;
 
             Profiler.BeginSample("Allocate");
-            handle = new Reconstruction.ClearGridJob
-            {
-                Grid = _gridBuffer,
-                GridID = _gridIDBuffer,
-            }.Schedule(_gridBuffer.Length, batchCount);
+            Probe.Begin(PerfStage.Allocate);
 
-            handle = new Reconstruction.AllocateBlockJob()
+            // Discover the blocks first; the dense buffers are sized to fit them afterwards.
+            new Reconstruction.AllocateBlockJob()
             {
-                Hashes = _hashes,
                 Ps = _particlesTemp,
                 GridLut = _gridLut,
                 MinPos = minPos,
-            }.Schedule(handle);
-            handle.Complete();
+            }.Schedule().Complete();
 
             var keys = _gridLut.GetKeyArray(Allocator.TempJob);
             blockNum = keys.Length;
+
+            EnsureGridCapacity(blockNum);
+
+            new Reconstruction.ClearGridJob
+            {
+                Grid = _gridBuffer,
+                GridID = _gridIDBuffer,
+            }.Schedule(blockNum, batchCount).Complete();
 
             new Reconstruction.ColorBlockJob()
             {
@@ -361,8 +394,10 @@ namespace Slime
             }.Schedule().Complete();
 
             Profiler.EndSample();
+            Probe.End(PerfStage.Allocate);
 
             Profiler.BeginSample("Splat");
+            Probe.Begin(PerfStage.Splat);
 
 #if USE_SPLAT_SINGLE_THREAD
             handle = new Reconstruction.DensityProjectionJob()
@@ -408,8 +443,10 @@ namespace Slime
 #endif
             handle.Complete();
             Profiler.EndSample();
+            Probe.End(PerfStage.Splat);
 
             Profiler.BeginSample("Blur");
+            Probe.Begin(PerfStage.Blur);
 
             new Reconstruction.GridBlurJob()
             {
@@ -419,13 +456,32 @@ namespace Slime
                 GridWrite = _gridTempBuffer,
             }.Schedule(keys.Length, batchCount, handle).Complete();
 
+            // Fragments of one or two particles never reach the threshold; give them a droplet
+            new Reconstruction.DropletJob()
+            {
+                Ps = _particlesTemp,
+                DropletRadius = _dropletRadiusBuffer,
+                GridLut = _gridLut,
+                CellTable = _cellTable,
+                CellBounds = _cellBounds,
+                Keys = keys,
+                Grid = _gridBuffer,
+                BlurredGrid = _gridTempBuffer,
+                Threshold = threshold,
+                MinPos = minPos,
+            }.Schedule(keys.Length, batchCount).Complete();
+
             Profiler.EndSample();
+            Probe.End(PerfStage.Blur);
 
             Profiler.BeginSample("Marching cubes");
+            Probe.Begin(PerfStage.MarchingCubes);
             _mesh = _marchingCubes.MarchingCubesParallel(keys, _gridLut, _gridTempBuffer, threshold, PBF_Utils.Scale * PBF_Utils.CellSize);
             Profiler.EndSample();
+            Probe.End(PerfStage.MarchingCubes);
             
             Profiler.BeginSample("CCA");
+            Probe.Begin(PerfStage.Cca);
             _ccaTick++;
             if (ccaInterval <= 1 || _ccaTick % ccaInterval == 0)
             {
@@ -452,8 +508,40 @@ namespace Slime
             }
 
             Profiler.EndSample();
+            Probe.End(PerfStage.Cca);
 
             keys.Dispose();
+
+            Probe.End(PerfStage.SurfaceTotal);
+        }
+
+        /// <summary>
+        /// AllocateBlockJob hands out contiguous offsets (0 .. blockCount-1) * GridSize, and nothing
+        /// stops the block count at GridNum once the slime spreads out or splits. Every dense buffer is
+        /// therefore grown to hold all allocated blocks before anything indexes it.
+        /// </summary>
+        private void EnsureGridCapacity(int blockCount)
+        {
+            if (blockCount <= _gridCapacity) return;
+
+            int oldCapacity = _gridCapacity;
+            int capacity = _gridCapacity;
+            while (capacity < blockCount) capacity *= 2;
+
+            _gridBuffer.Dispose();
+            _gridTempBuffer.Dispose();
+            _gridIDBuffer.Dispose();
+            _blockBuffer.Dispose();
+
+            _gridCapacity = capacity;
+            int gridCells = PBF_Utils.GridSize * capacity;
+            _gridBuffer = new NativeArray<float>(gridCells, Allocator.Persistent);
+            _gridTempBuffer = new NativeArray<float>(gridCells, Allocator.Persistent);
+            _gridIDBuffer = new NativeArray<int>(gridCells, Allocator.Persistent);
+            _blockBuffer = new NativeArray<int4>(capacity, Allocator.Persistent);
+
+            Debug.LogWarning($"[Slime] surface grid grew {oldCapacity} -> {capacity} blocks ({blockCount} needed). " +
+                             "Surface cost scales with the block count.", this);
         }
 
         private void Simulate()
@@ -552,7 +640,7 @@ namespace Slime
                 float3 center = minPos + component.Center * PBF_Utils.CellSize;
                 if (extent.y < 3)
                     center.y += extent.y * PBF_Utils.Scale * PBF_Utils.CellSize;
-                float3 toMain = 5 * math.normalize((float3)trans.position * PBF_Utils.InvScale - center);
+                float3 toMain = 5 * math.normalizesafe((float3)trans.position * PBF_Utils.InvScale - center);
                 _controllerBuffer.Add(new ParticleController()
                 {
                     Center = center,
@@ -851,7 +939,9 @@ namespace Slime
                     var slime = _slimeInstances[i];
                     if (!slime.Active) continue;
                     Gizmos.DrawWireSphere(slime.Center * PBF_Utils.Scale, slime.Radius * PBF_Utils.Scale);
+#if UNITY_EDITOR
                     UnityEditor.Handles.Label(slime.Center * PBF_Utils.Scale, $"id:{i}");
+#endif
                     if (_connect)
                         Gizmos.DrawLine(slime.Center * PBF_Utils.Scale + new float3(0, 0.1f, 0), trans.position + new Vector3(0, 0.1f, 0));
                 }

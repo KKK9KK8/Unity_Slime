@@ -36,6 +36,8 @@ namespace Slime
         public const float TargetDensity = 1.5f;
         public const int GridSize = 4 * 4 * 4;
         public const int GridNum = 768;
+        // Particles with fewer neighbours than this get a droplet in the surface reconstruction
+        public const int DropletNeighbours = 3;
 
         public const float h = 1.0f;
         public const float h2 = h * h;
@@ -183,7 +185,11 @@ namespace Slime
                 int3 max = math.int3(int.MinValue);
                 for (int i = 0; i < Ps.Length; ++i)
                 {
-                    int3 coord = PBF_Utils.GetCoord(Ps[i].Position);
+                    float3 pos = Ps[i].Position;
+                    // A non-finite position floors to int.MinValue and would poison the bounds
+                    if (!math.all(math.isfinite(pos))) continue;
+
+                    int3 coord = PBF_Utils.GetCoord(pos);
                     min = math.min(min, coord);
                     max = math.max(max, coord);
                 }
@@ -219,8 +225,12 @@ namespace Slime
                     if (i < Hashes.Length && Hashes[i].x == currentKey) continue;
 
                     // every particle in a run shares one cell, so the first one locates it
-                    int3 coord = PBF_Utils.GetCoord(Ps[Hashes[start].y].Position);
-                    CellTable[PBF_Utils.CellTableIndex(coord, cellMin, cellDims)] = new int2(start, i);
+                    int3 local = PBF_Utils.GetCoord(Ps[Hashes[start].y].Position) - cellMin;
+                    // Runs outside the bounds (non-finite positions) are left out of the table:
+                    // their wrapped index would otherwise address memory outside it
+                    if (math.any(local < 0)) continue;
+
+                    CellTable[PBF_Utils.CellTableIndex(local + cellMin, cellMin, cellDims)] = new int2(start, i);
 
                     if (i < Hashes.Length)
                     {
@@ -372,7 +382,8 @@ namespace Slime
                         if (r2 >= PBF_Utils.h2) continue;
 
                         float r = math.sqrt(r2);
-                        float3 w_spiky = PBF_Utils.SpikyKernelPow3(r) * math.normalize(dir);
+                        // Coincident particles give a zero direction; normalizesafe keeps that finite
+                        float3 w_spiky = PBF_Utils.SpikyKernelPow3(r) * math.normalizesafe(dir);
                         float corr = PBF_Utils.SmoothingKernelPoly6(r2) / W_dp;
                         float s_corr = -TensileK * corr * corr * corr * corr;
                         dp += (lambda + Lambda[j] + s_corr) * w_spiky;

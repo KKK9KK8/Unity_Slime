@@ -45,7 +45,8 @@ namespace Slime
             
             public void Execute()
             {
-                var visited = new NativeArray<bool>(Grid.Length, Allocator.Temp);
+                // Stale flags would make the flood fill skip live cells, so start from zeroed memory
+                var visited = new NativeArray<bool>(Grid.Length, Allocator.Temp, NativeArrayOptions.ClearMemory);
                 var stack = new NativeList<int3>(256, Allocator.Temp);
                 int2 off = new int2(1, 0);
 
