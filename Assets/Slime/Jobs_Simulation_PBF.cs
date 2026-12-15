@@ -227,12 +227,14 @@ namespace Slime
                     if (i < Hashes.Length && Hashes[i].x == currentKey) continue;
 
                     // every particle in a run shares one cell, so the first one locates it
-                    int3 local = PBF_Utils.GetCoord(Ps[Hashes[start].y].Position) - cellMin;
+                    int3 cell = PBF_Utils.GetCoord(Ps[Hashes[start].y].Position);
                     // Runs outside the bounds (non-finite positions) are left out of the table:
-                    // their wrapped index would otherwise address memory outside it
-                    if (math.any(local < 0)) continue;
-
-                    CellTable[PBF_Utils.CellTableIndex(local + cellMin, cellMin, cellDims)] = new int2(start, i);
+                    // their wrapped index would otherwise address memory outside it. The run still
+                    // has to be closed, so only the write is skipped - jumping past the state
+                    // update below would keep the previous run's key and start, and every later
+                    // particle would then be recorded as a run of its own.
+                    if (!math.any(cell - cellMin < 0))
+                        CellTable[PBF_Utils.CellTableIndex(cell, cellMin, cellDims)] = new int2(start, i);
 
                     if (i < Hashes.Length)
                     {
@@ -254,6 +256,9 @@ namespace Slime
             [WriteOnly] public NativeArray<float3> PosOld;
             [WriteOnly] public NativeArray<float3> PosPredict;
             [WriteOnly] public NativeArray<float3> VelocityOut;
+            // The component id has to travel with the particle, otherwise the id that CCA wrote
+            // into the old order is lost as soon as the particles are re-sorted.
+            [WriteOnly] public NativeArray<int> IdOut;
 
             public void Execute(int i)
             {
@@ -261,6 +266,7 @@ namespace Slime
                 PosPredict[i] = PsNew[id].Position;
                 PosOld[i] = PsRaw[id].Position;
                 VelocityOut[i] = Velocity[id];
+                IdOut[i] = PsRaw[id].ID;
             }
         }
 
@@ -293,6 +299,11 @@ namespace Slime
                                     math.normalizesafe(toCenter);
                     }
                 }
+
+                // A controller built from a component that still held a bad particle would otherwise
+                // hand NaN to every particle it touches.
+                if (!math.all(math.isfinite(velocity)))
+                    velocity = float3.zero;
 
                 p.Position += velocity * PBF_Utils.PredictStep;
                 PsNew[i] = p;
@@ -334,7 +345,10 @@ namespace Slime
 
                         float r = math.sqrt(r2);
                         rho += PBF_Utils.SmoothingKernelPoly6(r2) / PBF_Utils.TargetDensity;
-                        float3 grad_j = PBF_Utils.DerivativeSpikyPow3(r) / PBF_Utils.TargetDensity * math.normalize(dir);
+                        // Two particles predicted to the same spot give a zero direction, and
+                        // math.normalize(0) is NaN. One NaN lambda is enough to take the whole
+                        // surface down, because it spreads through every neighbour loop.
+                        float3 grad_j = PBF_Utils.DerivativeSpikyPow3(r) / PBF_Utils.TargetDensity * math.normalizesafe(dir);
                         sigmaGrad += math.lengthsq(grad_j);
                         grad_i += grad_j;
                     }
@@ -342,7 +356,8 @@ namespace Slime
 
                 sigmaGrad += math.dot(grad_i, grad_i);
                 float c = math.max(-0.2f, rho / PBF_Utils.TargetDensity - 1.0f);
-                Lambda[i] = -c / (sigmaGrad + 1e-5f);
+                float lambda = -c / (sigmaGrad + 1e-5f);
+                Lambda[i] = math.isfinite(lambda) ? lambda : 0f;
             }
         }
 
@@ -355,6 +370,10 @@ namespace Slime
             // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
             [ReadOnly] public NativeArray<int3> CellBounds;
             [WriteOnly] public NativeArray<Particle> PsNew;
+            // Component id carried through the sort by ShuffleJob. Writing 0 here used to make every
+            // particle read Controllers[0] in ApplyForceJob, so the pull towards the blob - and the
+            // player velocity with it - was anchored on whichever component happened to be id 0.
+            [ReadOnly] public NativeArray<int> Id;
             private const float TensileDq = 0.25f * PBF_Utils.h;
             private const float TensileK = 0.1f;
             // private const int TensileN = 4;
@@ -397,7 +416,7 @@ namespace Slime
                 PsNew[i] = new Particle
                 {
                     Position = position - dp,
-                    ID = 0,
+                    ID = Id[i],
                 };
             }
         }
@@ -436,6 +455,20 @@ namespace Slime
                     }
                 }
                 float3 vel = (p.Position - PosOld[i]) / PBF_Utils.DeltaTime;
+                // NaN is sticky: a particle that goes non-finite stays non-finite and poisons every
+                // neighbour loop it takes part in, which is how a single bad particle empties the
+                // whole surface. Put it back where it was and drop its velocity instead.
+                if (!math.all(math.isfinite(p.Position)) || !math.all(math.isfinite(vel)))
+                {
+                    float3 fallback = PosOld[i];
+                    if (!math.all(math.isfinite(fallback)))
+                        fallback = new float3(0f, 1f, 0f);
+                    p.Position = fallback;
+                    Velocity[i] = float3.zero;
+                    Ps[i] = p;
+                    return;
+                }
+
                 Velocity[i] = math.min(30, math.length(vel)) * math.normalizesafe(vel);
                 Ps[i] = p;
             }

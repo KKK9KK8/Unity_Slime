@@ -1,5 +1,6 @@
 using Unity.Burst;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Jobs;
 using Unity.Mathematics;
 
@@ -141,20 +142,20 @@ namespace Slime
         }
 
         /// <summary>
-        /// Clears the blocks allocated this step. Their offsets are contiguous
-        /// (0 .. blockCount-1) * GridSize, so schedule with blockCount iterations; cells are only
-        /// ever read through GridLut, so unallocated space does not need clearing.
+        /// Clears the blocks allocated this step. AllocateBlockJob hands out contiguous offsets
+        /// (0 .. blockCount-1) * GridSize, so the live part of the grid is a single run of
+        /// blockCount * GridSize floats and one memset covers it; cells past that are only ever read
+        /// through GridLut, so unallocated space does not need clearing.
         /// </summary>
         [BurstCompile]
-        public struct ClearGridJob : IJobParallelFor
+        public unsafe struct ClearGridBlocksJob : IJob
         {
-            [WriteOnly, NativeDisableParallelForRestriction] public NativeArray<float> Grid;
+            [WriteOnly] public NativeArray<float> Grid;
+            public int BlockCount;
 
-            public void Execute(int i)
+            public void Execute()
             {
-                int offset = i * PBF_Utils.GridSize;
-                for (int j = 0; j < PBF_Utils.GridSize; j++)
-                    Grid[offset + j] = 0;
+                UnsafeUtility.MemClear(Grid.GetUnsafePtr(), BlockCount * PBF_Utils.GridSize * sizeof(float));
             }
         }
 
@@ -543,6 +544,11 @@ namespace Slime
                     return;
 
                 float* block = stackalloc float[6 * 6 * 6];
+                // stackalloc is not zeroed, and a neighbour block that was never allocated is
+                // skipped below, so its share of the window would still hold whatever the previous
+                // iteration left on the stack. Those cells have to read as "no density", otherwise
+                // the blur folds stale garbage into the field and the surface breaks apart.
+                UnsafeUtility.MemClear(block, 6 * 6 * 6 * sizeof(float));
 
                 // The blur reads coords [key*4-1, key*4+5): six cells per axis. A neighbour at offset
                 // d only contributes the local cells of its own block that land inside that window

@@ -48,6 +48,42 @@ namespace Slime
                  "resting blob; 0 = use the raw particle bounds.")]
         [SerializeField, Range(0f, 2f)] private float ccaBoundsPadding = 0.55f;
 
+        [Tooltip("Control belongs to the blob the player is standing closest to. A challenger has to be " +
+                 "this many times closer than the blob that is currently controlled before it takes over. " +
+                 "1 = follow the nearest blob instantly, which lets two blobs next to each other trade " +
+                 "control.")]
+        [SerializeField, Range(1f, 2f)] private float controlSwitchRatio = 1.25f;
+
+        [Tooltip("A challenger also has to be at least this much closer, in simulation units (rest " +
+                 "particle spacing is about 0.76). The ratio alone cannot tell two blobs apart when the " +
+                 "player is almost equidistant from both; 0 disables this term.")]
+        [SerializeField, Min(0f)] private float controlSwitchMargin = 0.5f;
+
+        [Tooltip("Minimum FixedUpdate ticks between two automatic control switches, so a blob that is only " +
+                 "briefly ahead cannot steal control. 50 ticks is about one second.")]
+        [SerializeField, Min(0)] private int controlSwitchDwell = 30;
+
+        [Tooltip("Share of the concentration the blobs the player does not control keep. 0 lets them " +
+                 "collapse into a flat pancake under gravity; a little keeps them as a puddle with some " +
+                 "thickness until the player comes to collect them.")]
+        [SerializeField, Range(0f, 1f)] private float puddleConcentration = 0.15f;
+
+        [Tooltip("Only the controlled blob gets a face. Turn off to put a face on every blob again.")]
+        [SerializeField] private bool eyesOnlyOnControlled = true;
+
+        [Tooltip("Upper bound on faces when eyesOnlyOnControlled is off. Faces are presentation only - " +
+                 "nothing in the solver reads them - so the count is capped instead of following the " +
+                 "number of blobs. Matching every face against every blob cost 15.8 ms per fixed step " +
+                 "at 790 blobs.")]
+        [SerializeField, Range(1, 32)] private int maxFaces = 8;
+
+        [Tooltip("How many component boxes componentDebug draws. Labels are only drawn for the blobs " +
+                 "that own a face; 790 labels alone cost about 23 ms per Scene view repaint.")]
+        [SerializeField, Min(0)] private int componentDebugMax = 128;
+
+        [Tooltip("Logs every control switch.")]
+        [SerializeField] private bool logControlSwitch = true;
+
         [Tooltip("Solver substeps per FixedUpdate tick. 2 is the tuned default; 1 halves the solver " +
                  "cost but makes the slime softer and more compressible.")]
         [SerializeField, Range(1, 4)] private int substeps = 2;
@@ -87,6 +123,7 @@ namespace Slime
         private NativeArray<int2> _cellTable;
         private NativeArray<int3> _cellBounds;
         private NativeArray<int2> _hashes;
+        private NativeArray<int> _idBuffer;
         private NativeArray<float4x4> _covBuffer;
         private NativeArray<float> _dropletRadiusBuffer;
         private NativeHashSet<int3> _dropletSeen;
@@ -130,7 +167,16 @@ namespace Slime
         private bool _connect;
         private NativeList<SlimeInstance> _slimeInstances;
         private int _controlledInstance;
+        // Control state, tracked by position because component ids are rebuilt on every CCA pass.
+        private bool _hasControl;
+        private float3 _controlCenter;
+        private int _controlledComponent = -1;
+        private int _ticksSinceControlSwitch;
+        // Set when control changes hands, so the face jumps to the new blob instead of flying over.
+        private bool _snapEye;
         private Stack<int> _instancePool;
+        // Components that own a face this tick, controlled blob first. Rebuilt every tick.
+        private readonly List<int> _faceComponents = new List<int>(32);
 
         void Awake()
         {
@@ -139,6 +185,17 @@ namespace Slime
         }
 
         void Start()
+        {
+            Initialize();
+        }
+
+        /// <summary>
+        /// Allocates every native container. Start runs once, but a script recompile in play mode
+        /// reloads the domain and recreates this object without running Start again, so the loop
+        /// would keep handing default containers to the jobs - which aborts them and floods the
+        /// console. FixedUpdate therefore re-initializes when the containers are gone.
+        /// </summary>
+        private void Initialize()
         {
             _particles = new NativeArray<Particle>(PBF_Utils.Num, Allocator.Persistent);
             float half = PBF_Utils.Width / 2.0f;
@@ -191,6 +248,8 @@ namespace Slime
                 PBF_Utils.CellTableCap * PBF_Utils.CellTableCap * PBF_Utils.CellTableCap, Allocator.Persistent);
             _cellBounds = new NativeArray<int3>(2, Allocator.Persistent);
             _hashes = new NativeArray<int2>(particleNum, Allocator.Persistent);
+            // Component id per particle, carried through the per-substep sort by ShuffleJob.
+            _idBuffer = new NativeArray<int>(particleNum, Allocator.Persistent);
             
             _componentsBuffer = new NativeList<Effects.Component>(16, Allocator.Persistent);
             _ccaParent = new NativeArray<int>(particleNum, Allocator.Persistent);
@@ -242,6 +301,7 @@ namespace Slime
             if (_cellTable.IsCreated) _cellTable.Dispose();
             if (_cellBounds.IsCreated) _cellBounds.Dispose();
             if (_hashes.IsCreated) _hashes.Dispose();
+            if (_idBuffer.IsCreated) _idBuffer.Dispose();
             if (_posPredict.IsCreated) _posPredict.Dispose();
             if (_posOld.IsCreated) _posOld.Dispose();
             if (_lambdaBuffer.IsCreated) _lambdaBuffer.Dispose();
@@ -267,15 +327,19 @@ namespace Slime
             if (_slimeInstances.IsCreated) _slimeInstances.Dispose();
             if (_colliderBuffer.IsCreated)  _colliderBuffer.Dispose();
 
-            _marchingCubes.Dispose();
-            _particlePosBuffer.Release();
-            _particleCovBuffer.Release();
-            _bubblesDataBuffer.Release();
+            _marchingCubes?.Dispose();
+            _particlePosBuffer?.Release();
+            _particleCovBuffer?.Release();
+            _bubblesDataBuffer?.Release();
 
         }
 
         void Update()
         {
+            // Same domain reload case as FixedUpdate: nothing to draw or read while uninitialized.
+            if (!_particles.IsCreated)
+                return;
+
             HandleMouseInteraction();
 
             if (renderMode == RenderMode.Particles)
@@ -292,9 +356,13 @@ namespace Slime
 
             if (concentration > 5)
             {
-                foreach (var slime in _slimeInstances)
+                for (int i = 0; i < _slimeInstances.Length; i++)
                 {
+                    var slime = _slimeInstances[i];
                     if (!slime.Active) continue;
+                    // A face on a blob the player does not control is exactly the stray eye that used
+                    // to float next to a handful of particles.
+                    if (eyesOnlyOnControlled && i != _controlledInstance) continue;
 
                     Graphics.DrawMesh(faceMesh, Matrix4x4.TRS(slime.Pos * PBF_Utils.Scale,
                         Quaternion.LookRotation(-slime.Dir),
@@ -305,6 +373,14 @@ namespace Slime
 
         private void FixedUpdate()
         {
+            // A domain reload in play mode rebuilds the managed object without re-running Start, so
+            // every container is a default struct again while the loop keeps ticking.
+            if (!_particles.IsCreated)
+            {
+                Initialize();
+                if (!_particles.IsCreated) return;
+            }
+
             Probe.BeginFixedStep();
             Probe.Begin(PerfStage.FixedTotal);
 
@@ -405,10 +481,11 @@ namespace Slime
 
             EnsureGridCapacity(blockNum);
 
-            new Reconstruction.ClearGridJob
+            new Reconstruction.ClearGridBlocksJob
             {
                 Grid = _gridBuffer,
-            }.Schedule(blockNum, batchCount).Complete();
+                BlockCount = math.min(blockNum, _gridCapacity),
+            }.Schedule().Complete();
 
             new Reconstruction.ColorBlockJob()
             {
@@ -552,15 +629,15 @@ namespace Slime
         /// </summary>
         private void EnsureGridCapacity(int blockCount)
         {
-            if (blockCount <= _gridCapacity) return;
+            if (blockCount <= _gridCapacity && _gridBuffer.IsCreated) return;
 
             int oldCapacity = _gridCapacity;
-            int capacity = _gridCapacity;
+            int capacity = math.max(_gridCapacity, PBF_Utils.GridNum);
             while (capacity < blockCount) capacity *= 2;
 
-            _gridBuffer.Dispose();
-            _gridTempBuffer.Dispose();
-            _blockBuffer.Dispose();
+            if (_gridBuffer.IsCreated) _gridBuffer.Dispose();
+            if (_gridTempBuffer.IsCreated) _gridTempBuffer.Dispose();
+            if (_blockBuffer.IsCreated) _blockBuffer.Dispose();
 
             _gridCapacity = capacity;
             int gridCells = PBF_Utils.GridSize * capacity;
@@ -568,8 +645,9 @@ namespace Slime
             _gridTempBuffer = new NativeArray<float>(gridCells, Allocator.Persistent);
             _blockBuffer = new NativeArray<int4>(capacity, Allocator.Persistent);
 
-            Debug.LogWarning($"[Slime] surface grid grew {oldCapacity} -> {capacity} blocks ({blockCount} needed). " +
-                             "Surface cost scales with the block count.", this);
+            if (oldCapacity != capacity)
+                Debug.LogWarning($"[Slime] surface grid grew {oldCapacity} -> {capacity} blocks ({blockCount} needed). " +
+                                 "Surface cost scales with the block count.", this);
         }
 
         private void Simulate()
@@ -615,6 +693,7 @@ namespace Slime
                 PosOld = _posOld,
                 PosPredict = _posPredict,
                 VelocityOut = _velocityTempBuffer,
+                IdOut = _idBuffer,
             }.Schedule(_particles.Length, batchCount, handle);
 
             handle = new Simulation_PBF.ComputeLambdaJob
@@ -632,6 +711,7 @@ namespace Slime
                 PosPredict = _posPredict,
                 Lambda = _lambdaBuffer,
                 PsNew = _particles,
+                Id = _idBuffer,
             }.Schedule(_particles.Length, batchCount, handle);
 
             handle = new Simulation_PBF.UpdateJob
@@ -659,6 +739,8 @@ namespace Slime
         {
             _controllerBuffer.Clear();
 
+            int controlled = SelectControlledComponent();
+
             for (int i = 0; i < _componentsBuffer.Length; i++)
             {
                 var component = _componentsBuffer[i];
@@ -670,160 +752,312 @@ namespace Slime
                 if (extent.y < 3 * PBF_Utils.CellSize)
                     center.y += extent.y * PBF_Utils.Scale;
                 float3 toMain = 5 * math.normalizesafe((float3)trans.position * PBF_Utils.InvScale - center);
+                // The controlled blob keeps the full pull and follows the player; every other blob
+                // keeps a fraction of it, so it slumps into a puddle under gravity instead of
+                // collapsing into a flat pancake, and waits there to be collected. The gather key
+                // (P) is an explicit request to pull everything back in, so it overrides that.
+                float pull = i == controlled || _connect ? concentration : concentration * puddleConcentration;
                 _controllerBuffer.Add(new ParticleController()
                 {
                     Center = center,
                     Radius = radius,
                     Velocity = _connect ? toMain : float3.zero,
-                    Concentration = concentration,
+                    Concentration = pull,
                 });
             }
             if (_controllerBuffer.Length == 1) _connect = false;
-            
-            RearrangeInstances();
+
+            RearrangeInstances(controlled);
+            // Consumed by the controlled instance; never let it leak into a later tick.
+            _snapEye = false;
         }
 
-        private void RearrangeInstances()
+        /// <summary>
+        /// Decides which component the player controls: the one the player is closest to.
+        ///
+        /// Component ids are rebuilt on every CCA pass and the particles behind them are re-sorted
+        /// every substep, so an id means nothing from one tick to the next. The blob that is
+        /// controlled right now is therefore recognised by where it was last tick, and a challenger
+        /// has to be clearly closer (ratio, plus an absolute margin) and the previous switch old
+        /// enough (dwell) before it takes over. Without both, two blobs next to each other trade
+        /// control - and the face - every few ticks.
+        ///
+        /// Distance is measured to the component's box rather than to its centre: the player stands
+        /// on the surface of a blob, so a big puddle whose edge is next to the player is closer than
+        /// a speck whose centre happens to be nearer. Standing on a blob gives distance 0, which is
+        /// also why control does not flip while the player keeps walking with their own blob.
+        /// </summary>
+        private int SelectControlledComponent()
         {
-            if (_slimeInstances.Length - _instancePool.Count > _controllerBuffer.Length)
+            int count = _componentsBuffer.Length;
+            _ticksSinceControlSwitch++;
+
+            if (count == 0)
             {
-                var used = new NativeArray<bool>(_slimeInstances.Length, Allocator.Temp);
-                for (int controllerID = 0; controllerID < _controllerBuffer.Length; controllerID++)
+                _hasControl = false;
+                _controlledComponent = -1;
+                return -1;
+            }
+
+            float3 playerPos = (float3)trans.position * PBF_Utils.InvScale;
+
+            int nearest = 0;
+            float nearestDst = DistanceToComponent(_componentsBuffer[0], playerPos);
+            for (int i = 1; i < count; i++)
+            {
+                float dst = DistanceToComponent(_componentsBuffer[i], playerPos);
+                if (dst < nearestDst)
                 {
-                    var controller = _controllerBuffer[controllerID];
-                    var center = controller.Center;
-                    int instanceID = -1;
-                    float minDst = float.MaxValue;
-                    for (int j = 0; j < _slimeInstances.Length; j++)
-                    {
-                        var slime = _slimeInstances[j];
-                        if (used[j] || !slime.Active) continue;
-                        var pos = slime.Center;
-                        float dst = math.lengthsq(center - pos);
-                        if (dst < minDst)
-                        {
-                            minDst = dst;
-                            instanceID = j;
-                        }
-                    }
-                    
-                    used[instanceID] = true;
-                    UpdateInstanceController(instanceID, controllerID);
-                }
-
-                for (int i = 0; i < _slimeInstances.Length; i++)
-                {
-                    var slime = _slimeInstances[i];
-                    if (used[i] || !slime.Active) continue;
-                    slime.Active = false;
-                    _slimeInstances[i] = slime;
-                    _instancePool.Push(i);
-                }
-                used.Dispose();
-
-                if (!_slimeInstances[_controlledInstance].Active)
-                {
-                    float3 pos = trans.position * PBF_Utils.InvScale;
-                    float minDst = float.MaxValue;
-                    for (int i = 0; i < _slimeInstances.Length; i++)
-                    {
-                        var slime = _slimeInstances[i];
-                        if (!slime.Active) continue;
-
-                        float dst = math.lengthsq(pos - slime.Center);
-                        if (dst < minDst)
-                        {
-                            minDst = dst;
-                            _controlledInstance = i;
-                        }
-                    }
-
-                    int controllerID = _slimeInstances[_controlledInstance].ControllerID;
-                    UpdateInstanceController(_controlledInstance, controllerID);
+                    nearestDst = dst;
+                    nearest = i;
                 }
             }
-            else
+
+            int current = -1;
+            float currentDst = 0f;
+            if (_hasControl)
             {
-                var used = new NativeArray<bool>(_controllerBuffer.Length, Allocator.Temp);
-                for (int instanceID = 0; instanceID < _slimeInstances.Length; instanceID++)
+                // Same box distance, so a blob that absorbed another one is still recognised: the
+                // centre moves when two blobs merge, but the old centre usually stays inside the box.
+                float minDst = float.MaxValue;
+                for (int i = 0; i < count; i++)
                 {
-                    var slime = _slimeInstances[instanceID];
-                    if (!slime.Active)  continue;
-                    var pos = slime.Center;
-                    int controllerID = -1;
-                    float minDst = float.MaxValue;
-                    for (int j = 0; j < _controllerBuffer.Length; j++)
+                    float dst = DistanceToComponent(_componentsBuffer[i], _controlCenter);
+                    if (dst < minDst)
                     {
-                        if (used[j]) continue;
-                        var cl = _controllerBuffer[j];
-                        var center = cl.Center;
-                        float dst = math.lengthsq(center - pos);
-                        if (dst < minDst)
-                        {
-                            minDst = dst;
-                            controllerID = j;
-                        }
+                        minDst = dst;
+                        current = i;
                     }
-                    used[controllerID] = true;
-                    UpdateInstanceController(instanceID, controllerID);
                 }
-                
-                for (int i = 0; i < _controllerBuffer.Length; i++)
+                currentDst = DistanceToComponent(_componentsBuffer[current], playerPos);
+            }
+
+            int target = nearest;
+            if (current >= 0)
+            {
+                bool clearlyCloser = currentDst > nearestDst * controlSwitchRatio &&
+                                     currentDst - nearestDst > controlSwitchMargin;
+                bool settled = _ticksSinceControlSwitch >= controlSwitchDwell;
+                if (current == nearest || !clearlyCloser || !settled)
+                    target = current;
+            }
+
+            if (target != current)
+            {
+                _ticksSinceControlSwitch = 0;
+                _snapEye = true;
+                // The player drives a rigidbody, so hand that rigidbody to the new blob instead of
+                // dragging the blob across the scene to where the old one was.
+                trans.position = (Vector3)(_componentsBuffer[target].Center * PBF_Utils.Scale);
+                if (logControlSwitch)
+                    Debug.Log($"[Slime] control -> component {target} ({_componentsBuffer[target].ParticleCount} particles, " +
+                              $"distance {DistanceToComponent(_componentsBuffer[target], playerPos):F2}), " +
+                              $"was {(current < 0 ? "none" : _componentsBuffer[current].ParticleCount + " particles, distance " + currentDst.ToString("F2"))}", this);
+            }
+
+            _hasControl = true;
+            _controlCenter = _componentsBuffer[target].Center;
+            _controlledComponent = target;
+            return target;
+        }
+
+        /// <summary>
+        /// Distance from a point to a component's box, 0 when the point is inside it. Both the
+        /// control rule and the manual override measure with this, so "the blob the player is on"
+        /// means the same thing in both.
+        /// </summary>
+        private static float DistanceToComponent(Effects.Component component, float3 point)
+        {
+            float3 outside = math.max(math.max(component.BoundsMin - point, point - component.BoundsMax), 0f);
+            return math.length(outside);
+        }
+
+        /// <summary>
+        /// Manual override (R): hand control to the blob closest to the player right now. The
+        /// automatic rule takes over again once the dwell time has passed.
+        /// </summary>
+        private void ForceControlToNearest()
+        {
+            if (_componentsBuffer.Length == 0) return;
+
+            float3 pos = trans.position * PBF_Utils.InvScale;
+            int nearest = 0;
+            float minDst = float.MaxValue;
+            for (int i = 0; i < _componentsBuffer.Length; i++)
+            {
+                float dst = DistanceToComponent(_componentsBuffer[i], pos);
+                if (dst < minDst)
                 {
-                    if (used[i]) continue;
-                    var controller = _controllerBuffer[i];
-                    float3 dir = math.normalizesafe(
+                    minDst = dst;
+                    nearest = i;
+                }
+            }
+
+            _hasControl = true;
+            _controlCenter = _componentsBuffer[nearest].Center;
+            _controlledComponent = nearest;
+            _ticksSinceControlSwitch = 0;
+            _snapEye = true;
+            trans.position = (Vector3)(_componentsBuffer[nearest].Center * PBF_Utils.Scale);
+        }
+
+        /// <summary>
+        /// Picks the blobs that own a face this tick: the controlled one first, then the largest
+        /// remaining ones until the budget is spent. Cost is O(components * budget), which stays flat
+        /// when the slime shatters into hundreds of specks.
+        /// </summary>
+        private void PickFaceComponents(int controlledComponent, int budget)
+        {
+            _faceComponents.Clear();
+            int count = _componentsBuffer.Length;
+            if (controlledComponent >= 0 && controlledComponent < count)
+                _faceComponents.Add(controlledComponent);
+            if (budget <= _faceComponents.Count) return;
+
+            for (int i = 0; i < count; i++)
+            {
+                if (i == controlledComponent) continue;
+                int particles = _componentsBuffer[i].ParticleCount;
+
+                if (_faceComponents.Count < budget)
+                {
+                    int pos = _faceComponents.Count;
+                    while (pos > 0 && _componentsBuffer[_faceComponents[pos - 1]].ParticleCount < particles) pos--;
+                    _faceComponents.Insert(pos, i);
+                }
+                else if (particles > _componentsBuffer[_faceComponents[budget - 1]].ParticleCount)
+                {
+                    int pos = budget - 1;
+                    while (pos > 0 && _componentsBuffer[_faceComponents[pos - 1]].ParticleCount < particles) pos--;
+                    _faceComponents.RemoveAt(budget - 1);
+                    _faceComponents.Insert(pos, i);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Binds faces to a bounded set of blobs. The binding is decided first and only then applied,
+        /// because which face is the controlled one has to be known before the player velocity is
+        /// written into a controller.
+        ///
+        /// This used to match every face against every blob. Faces are presentation only - the solver
+        /// reads controllers, never instances - so that quadratic pass bought nothing but cost, and it
+        /// cost 15.8 ms per fixed step once 790 blobs existed, which is what pinned the editor to
+        /// 10 fps. Controllers are still built for every blob; only faces are capped.
+        /// </summary>
+        private void RearrangeInstances(int controlledComponent)
+        {
+            int budget = eyesOnlyOnControlled ? 1 : math.max(1, maxFaces);
+            PickFaceComponents(controlledComponent, budget);
+            int faceCount = _faceComponents.Count;
+
+            var bound = new NativeArray<int>(math.max(faceCount, 1), Allocator.Temp);
+            var instanceUsed = new NativeArray<bool>(math.max(_slimeInstances.Length, 1), Allocator.Temp);
+            for (int i = 0; i < bound.Length; i++) bound[i] = -1;
+
+            // Keep the face that already sits closest to each chosen blob.
+            for (int f = 0; f < faceCount; f++)
+            {
+                float3 center = _controllerBuffer[_faceComponents[f]].Center;
+                int instanceID = -1;
+                float minDst = float.MaxValue;
+                for (int j = 0; j < _slimeInstances.Length; j++)
+                {
+                    if (instanceUsed[j] || !_slimeInstances[j].Active) continue;
+                    float dst = math.lengthsq(center - _slimeInstances[j].Center);
+                    if (dst < minDst)
+                    {
+                        minDst = dst;
+                        instanceID = j;
+                    }
+                }
+                if (instanceID < 0) continue;
+                instanceUsed[instanceID] = true;
+                bound[f] = instanceID;
+            }
+
+            // Faces whose blob lost its slot go back to the pool.
+            for (int i = 0; i < _slimeInstances.Length; i++)
+            {
+                if (instanceUsed[i] || !_slimeInstances[i].Active) continue;
+                var slime = _slimeInstances[i];
+                slime.Active = false;
+                _slimeInstances[i] = slime;
+                _instancePool.Push(i);
+            }
+
+            // Chosen blobs without a face get one. UpdateInstanceController places it on the surface.
+            for (int f = 0; f < faceCount; f++)
+            {
+                if (bound[f] >= 0) continue;
+                int controllerID = _faceComponents[f];
+                var controller = _controllerBuffer[controllerID];
+                SlimeInstance slime = new SlimeInstance()
+                {
+                    Active = true,
+                    Center = controller.Center,
+                    Radius = controller.Radius,
+                    Dir = math.normalizesafe(
                         math.lengthsq(controller.Velocity) < 1e-3f
                             ? (float3)trans.position - controller.Center
                             : controller.Velocity,
-                        new float3(1, 0, 0));
-                    // Reads the blurred grid the surface is extracted from, so the eye lands on the
-                    // visible surface (droplets included) rather than on the raw gameplay field.
-                    new Effects.RayInsectJob
-                    {
-                        GridLut = _gridLut,
-                        Grid = _gridTempBuffer,
-                        Result = _boundsBuffer,
-                        Threshold = threshold,
-                        Pos = controller.Center,
-                        Dir = dir,
-                        MinPos = minPos,
-                    }.Schedule().Complete();
-                    
-                    float3 newPos = _boundsBuffer[0];
-                    if (!math.all(math.isfinite(newPos)))
-                        newPos = controller.Center + dir * controller.Radius * 0.5f;
-                    
-                    SlimeInstance slime = new SlimeInstance()
-                    {
-                        Active = true,
-                        Center =  controller.Center,
-                        Radius = controller.Radius,
-                        Dir = dir,
-                        Pos = newPos,
-                        ControllerID = i,
-                    };
-                    if (_instancePool.Count > 0)
-                        _slimeInstances[_instancePool.Pop()] = slime;
-                    else
-                        _slimeInstances.Add(slime);
+                        new float3(1, 0, 0)),
+                    Pos = controller.Center,
+                    ControllerID = controllerID,
+                };
+                int instanceID;
+                if (_instancePool.Count > 0)
+                {
+                    instanceID = _instancePool.Pop();
+                    _slimeInstances[instanceID] = slime;
                 }
-                used.Dispose();
+                else
+                {
+                    instanceID = _slimeInstances.Length;
+                    _slimeInstances.Add(slime);
+                }
+                bound[f] = instanceID;
             }
+
+            // Control follows the chosen component, not whichever face happens to sit next to the player.
+            // PickFaceComponents put the controlled blob first, so its face is bound[0].
+            _controlledInstance = controlledComponent >= 0 && faceCount > 0 ? bound[0] : -1;
+
+            for (int f = 0; f < faceCount; f++)
+            {
+                if (bound[f] < 0) continue;
+                UpdateInstanceController(bound[f], _faceComponents[f]);
+            }
+
+            bound.Dispose();
+            instanceUsed.Dispose();
         }
 
         private void UpdateInstanceController(int instanceID, int controllerID)
         {
             var slime = _slimeInstances[instanceID];
             var controller = _controllerBuffer[controllerID];
-            
-            if (instanceID == _controlledInstance)
+            bool controlled = instanceID == _controlledInstance;
+
+            if (controlled)
                 controller.Velocity = _velocity * PBF_Utils.InvScale;
 
             slime.ControllerID = controllerID;
             float speed = 0.1f;
-            slime.Radius = math.lerp(slime.Radius, controller.Radius, speed);
-            slime.Center = math.lerp(slime.Center, controller.Center, speed);
+            if (controlled && _snapEye)
+            {
+                // Control just changed hands: the face has to appear on the new blob, not fly over
+                // from the old one.
+                _snapEye = false;
+                slime.Radius = controller.Radius;
+                slime.Center = controller.Center;
+                slime.Pos = controller.Center;
+            }
+            else
+            {
+                slime.Radius = math.lerp(slime.Radius, controller.Radius, speed);
+                slime.Center = math.lerp(slime.Center, controller.Center, speed);
+            }
             Vector3 vec = controller.Velocity;
             if (vec.sqrMagnitude > 1e-4f)
             {
@@ -833,28 +1067,34 @@ namespace Slime
             }
             else
                 slime.Dir = Vector3.Slerp(slime.Dir, new Vector3(slime.Dir.x, 0, slime.Dir.z), speed);
-            
-            // Same field the mesh is extracted from, so the eye stays on the visible surface.
-            new Effects.RayInsectJob
+
+            // A face nobody can see does not need to be traced onto the surface.
+            if (controlled || !eyesOnlyOnControlled)
             {
-                GridLut = _gridLut,
-                Grid = _gridTempBuffer,
-                Result = _boundsBuffer,
-                Threshold = threshold,
-                Pos = controller.Center,
-                Dir = slime.Dir,
-                MinPos = minPos,
-            }.Schedule().Complete();
-            
-            float3 newPos = _boundsBuffer[0];
-            if (math.all(math.isfinite(newPos)))
-                slime.Pos = Vector3.Lerp(slime.Pos + vec * PBF_Utils.DeltaTime, newPos, 0.1f);
+                // Same field the mesh is extracted from, so the eye stays on the visible surface.
+                new Effects.RayInsectJob
+                {
+                    GridLut = _gridLut,
+                    Grid = _gridTempBuffer,
+                    Result = _boundsBuffer,
+                    Threshold = threshold,
+                    Pos = controller.Center,
+                    Dir = slime.Dir,
+                    MinPos = minPos,
+                }.Schedule().Complete();
+
+                float3 newPos = _boundsBuffer[0];
+                if (math.all(math.isfinite(newPos)))
+                    slime.Pos = Vector3.Lerp(slime.Pos + vec * PBF_Utils.DeltaTime, newPos, 0.1f);
+                else
+                    slime.Pos = controller.Center;
+            }
             else
                 slime.Pos = controller.Center;
-            
+
             _slimeInstances[instanceID] = slime;
-            
-            if (instanceID == _controlledInstance)
+
+            if (controlled)
             {
                 controller.Center = trans.position * PBF_Utils.InvScale;
                 _controllerBuffer[controllerID] = controller;
@@ -907,15 +1147,7 @@ namespace Slime
                 _connect = true;
             
             if (Input.GetKeyDown(KeyCode.R))
-            {
-                for (int i = 0; i < _slimeInstances.Length; i++)
-                {
-                    if (!_slimeInstances[i].Active) continue;
-                    _controlledInstance = i;
-                    trans.position = _slimeInstances[i].Center * PBF_Utils.Scale;
-                    break;
-                }
-            }
+                ForceControlToNearest();
             
             // if (Input.GetKey(KeyCode.W))
             //     velocity += new float3(0, 0, 1);
@@ -939,7 +1171,12 @@ namespace Slime
         {
             if (!Application.isPlaying)
                 return;
-            
+
+            // A domain reload in play mode recreates this object without re-running Start, so the
+            // native containers are gone while the Scene view keeps drawing.
+            if (!_componentsBuffer.IsCreated || !_slimeInstances.IsCreated)
+                return;
+
             Gizmos.color = Color.yellow;
             Gizmos.DrawWireCube(_bounds.center, _bounds.size);
             if (gridDebug)
@@ -957,15 +1194,33 @@ namespace Slime
 
             if (componentDebug)
             {
-                Gizmos.color = Color.green;
+                int drawn = 0;
                 for (var i = 0; i < _componentsBuffer.Length; i++)
                 {
+                    bool controlled = i == _controlledComponent;
+                    if (!controlled && drawn >= componentDebugMax) continue;
+                    drawn++;
+
                     var c = _componentsBuffer[i];
                     var size = (c.BoundsMax - c.BoundsMin) * PBF_Utils.Scale;
                     var center = c.Center * PBF_Utils.Scale;
+                    Gizmos.color = controlled ? Color.red : Color.green;
                     Gizmos.DrawWireCube((Vector3)center, size);
                 }
-                
+
+#if UNITY_EDITOR
+                // Labels are the expensive part - roughly 30 us each, so 790 of them cost about 23 ms
+                // per Scene view repaint. Only the blobs that own a face get one.
+                for (int f = 0; f < _faceComponents.Count; f++)
+                {
+                    int i = _faceComponents[f];
+                    if (i < 0 || i >= _componentsBuffer.Length) continue;
+                    var c = _componentsBuffer[i];
+                    UnityEditor.Handles.Label((Vector3)(c.Center * PBF_Utils.Scale),
+                        $"{c.ParticleCount} particles{(i == _controlledComponent ? " [control]" : "")}");
+                }
+#endif
+
                 for (var i = 0; i < _slimeInstances.Length; i++)
                 {
                     var slime = _slimeInstances[i];
