@@ -441,10 +441,51 @@ namespace Slime
         }
 
         /// <summary>
+        /// Collects the distinct blocks that hold at least one droplet particle. DropletJob only has
+        /// to visit those, so an intact slime no longer pays the 4x4x4 cell gather for every block.
+        /// </summary>
+        [BurstCompile]
+        public struct CollectDropletBlocksJob : IJob
+        {
+            [ReadOnly] public NativeArray<Particle> Ps;
+            [ReadOnly] public NativeArray<float> DropletRadius;
+            [ReadOnly] public NativeHashMap<int3, int> GridLut;
+            public NativeHashSet<int3> Seen;
+            public NativeList<int3> DropletKeys;
+            public float3 MinPos;
+
+            public void Execute()
+            {
+                Seen.Clear();
+                DropletKeys.Clear();
+                for (int i = 0; i < Ps.Length; i++)
+                {
+                    if (DropletRadius[i] <= 0f) continue;
+
+                    // Same block range AllocateBlockJob reserved for this particle: the droplet
+                    // reaches two voxels, so only these blocks can receive its density.
+                    int3 cell = (int3)math.floor((Ps[i].Position - MinPos) / PBF_Utils.CellSize);
+                    int3 blockMin = (cell - 2) >> 2;
+                    int3 blockMax = (cell + 2) >> 2;
+                    for (int bz = blockMin.z; bz <= blockMax.z; ++bz)
+                    for (int by = blockMin.y; by <= blockMax.y; ++by)
+                    for (int bx = blockMin.x; bx <= blockMax.x; ++bx)
+                    {
+                        int3 key = new int3(bx, by, bz);
+                        if (!GridLut.ContainsKey(key)) continue;
+                        if (Seen.Add(key)) DropletKeys.Add(key);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Adds a ball of density around every particle whose DropletRadius is positive. Their own
         /// kernel peaks far below the surface threshold, so without this a fragment of one or two
-        /// particles is simulated but has no surface. Runs after the blur and writes both grids, and
-        /// the ball is scaled to Threshold, so its surface sits at DropletRadius for any threshold.
+        /// particles is simulated but has no surface. Runs after the blur and writes only the blurred
+        /// grid the surface is extracted from, so the gameplay field read by the component pass, the
+        /// controllers and the particle ids stays the plain splat result. The ball is scaled to
+        /// Threshold, so its surface sits at DropletRadius for any threshold.
         /// </summary>
         [BurstCompile]
         public struct DropletJob : IJobParallelFor
@@ -455,9 +496,9 @@ namespace Slime
             [ReadOnly] public NativeArray<int2> CellTable;
             // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
             [ReadOnly] public NativeArray<int3> CellBounds;
-            [ReadOnly] public NativeSlice<int3> Keys;
+            // Only the blocks CollectDropletBlocksJob found, not every block of the slime.
+            [ReadOnly] public NativeArray<int3> Keys;
 
-            [NativeDisableParallelForRestriction] public NativeArray<float> Grid;
             [NativeDisableParallelForRestriction] public NativeArray<float> BlurredGrid;
 
             public float Threshold;
@@ -495,7 +536,6 @@ namespace Slime
                             if (v <= 0f) continue;
 
                             float density = norm * v * v * v;
-                            Grid[offset + c] += density;
                             BlurredGrid[offset + c] += density;
                         }
                     }

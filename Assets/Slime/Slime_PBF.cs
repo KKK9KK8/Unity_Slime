@@ -74,6 +74,8 @@ namespace Slime
         private NativeArray<int2> _hashes;
         private NativeArray<float4x4> _covBuffer;
         private NativeArray<float> _dropletRadiusBuffer;
+        private NativeHashSet<int3> _dropletSeen;
+        private NativeList<int3> _dropletKeys;
         private NativeArray<MyBoxCollider> _colliderBuffer;
         
         private NativeArray<float3> _boundsBuffer;
@@ -152,6 +154,8 @@ namespace Slime
             _gridLut = new NativeHashMap<int3, int>(PBF_Utils.GridNum, Allocator.Persistent);
             _covBuffer = new NativeArray<float4x4>(particleNum, Allocator.Persistent);
             _dropletRadiusBuffer = new NativeArray<float>(particleNum, Allocator.Persistent);
+            _dropletSeen = new NativeHashSet<int3>(64, Allocator.Persistent);
+            _dropletKeys = new NativeList<int3>(64, Allocator.Persistent);
             _blockBuffer = new NativeArray<int4>(_gridCapacity, Allocator.Persistent);
             _blockColorBuffer = new NativeArray<int>(9, Allocator.Persistent);
             
@@ -230,6 +234,8 @@ namespace Slime
             if (_gridTempBuffer.IsCreated) _gridTempBuffer.Dispose();
             if (_covBuffer.IsCreated) _covBuffer.Dispose();
             if (_dropletRadiusBuffer.IsCreated) _dropletRadiusBuffer.Dispose();
+            if (_dropletSeen.IsCreated) _dropletSeen.Dispose();
+            if (_dropletKeys.IsCreated) _dropletKeys.Dispose();
             if (_gridLut.IsCreated) _gridLut.Dispose();
             if (_blockBuffer.IsCreated) _blockBuffer.Dispose();
             if (_blockColorBuffer.IsCreated) _blockColorBuffer.Dispose();
@@ -456,20 +462,33 @@ namespace Slime
                 GridWrite = _gridTempBuffer,
             }.Schedule(keys.Length, batchCount, handle).Complete();
 
-            // Fragments of one or two particles never reach the threshold; give them a droplet
-            new Reconstruction.DropletJob()
+            // Fragments of one or two particles never reach the threshold; give them a droplet.
+            // Only the blocks that actually hold such a particle are visited.
+            new Reconstruction.CollectDropletBlocksJob
             {
                 Ps = _particlesTemp,
                 DropletRadius = _dropletRadiusBuffer,
                 GridLut = _gridLut,
-                CellTable = _cellTable,
-                CellBounds = _cellBounds,
-                Keys = keys,
-                Grid = _gridBuffer,
-                BlurredGrid = _gridTempBuffer,
-                Threshold = threshold,
+                Seen = _dropletSeen,
+                DropletKeys = _dropletKeys,
                 MinPos = minPos,
-            }.Schedule(keys.Length, batchCount).Complete();
+            }.Schedule().Complete();
+
+            if (_dropletKeys.Length > 0)
+            {
+                new Reconstruction.DropletJob
+                {
+                    Ps = _particlesTemp,
+                    DropletRadius = _dropletRadiusBuffer,
+                    GridLut = _gridLut,
+                    CellTable = _cellTable,
+                    CellBounds = _cellBounds,
+                    Keys = _dropletKeys.AsArray(),
+                    BlurredGrid = _gridTempBuffer,
+                    Threshold = threshold,
+                    MinPos = minPos,
+                }.Schedule(_dropletKeys.Length, batchCount).Complete();
+            }
 
             Profiler.EndSample();
             Probe.End(PerfStage.Blur);
@@ -748,10 +767,12 @@ namespace Slime
                             ? (float3)trans.position - controller.Center
                             : controller.Velocity,
                         new float3(1, 0, 0));
+                    // Reads the blurred grid the surface is extracted from, so the eye lands on the
+                    // visible surface (droplets included) rather than on the raw gameplay field.
                     new Effects.RayInsectJob
                     {
                         GridLut = _gridLut,
-                        Grid = _gridBuffer,
+                        Grid = _gridTempBuffer,
                         Result = _boundsBuffer,
                         Threshold = threshold,
                         Pos = controller.Center,
@@ -803,10 +824,11 @@ namespace Slime
             else
                 slime.Dir = Vector3.Slerp(slime.Dir, new Vector3(slime.Dir.x, 0, slime.Dir.z), speed);
             
+            // Same field the mesh is extracted from, so the eye stays on the visible surface.
             new Effects.RayInsectJob
             {
                 GridLut = _gridLut,
-                Grid = _gridBuffer,
+                Grid = _gridTempBuffer,
                 Result = _boundsBuffer,
                 Threshold = threshold,
                 Pos = controller.Center,
