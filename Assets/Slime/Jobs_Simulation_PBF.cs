@@ -56,17 +56,6 @@ namespace Slime
             public int Compare(int4 lhs, int4 rhs) => lhs.w - rhs.w;
         }
 
-        public static int GetKey(int3 coord)
-        {
-            unchecked
-            {
-                int key = coord.x & 1023;
-                key = (key << 10) | (coord.y & 1023);
-                key = (key << 10) | (coord.z & 1023);
-                return key;
-            }
-        }
-
         public const int CellTableCap = 64;
 
         public static int3 GetCoord(float3 pos)
@@ -74,22 +63,24 @@ namespace Slime
             return (int3)math.floor(pos / h);
         }
 
+        /// <summary>
+        /// Slot of a cell in the dense table. The table is a spatial hash with period cellDims: a
+        /// cell outside the window wraps onto a slot another cell may already own. Every caller
+        /// filters the candidates it gets back by distance, so an aliased candidate only costs a
+        /// little work. Dropping the cell instead - which is what this used to do - left every
+        /// particle without neighbours the moment one outlier stretched the window past
+        /// CellTableCap, and the whole slime fell apart into one blob per cell.
+        /// </summary>
         public static int CellTableIndex(int3 cell, int3 cellMin, int3 cellDims)
         {
             int3 local = cell - cellMin;
-            if (math.any(local >= cellDims))
-                local %= cellDims;
+            local = ((local % cellDims) + cellDims) % cellDims;
             return local.x + cellDims.x * (local.y + cellDims.y * local.z);
         }
 
         public static int2 GetCellRange(int3 cell, int3 cellMin, int3 cellDims, NativeArray<int2> cellTable)
         {
-            int3 local = cell - cellMin;
-            if (math.any(local < 0))
-                return int2.zero;
-            if (math.any(local >= cellDims))
-                local %= cellDims;
-            return cellTable[local.x + cellDims.x * (local.y + cellDims.y * local.z)];
+            return cellTable[CellTableIndex(cell, cellMin, cellDims)];
         }
     
         private const float KernelPoly6 = 315 / (64 * math.PI * h2 * h2 * h2 * h2 * h);
@@ -162,13 +153,18 @@ namespace Slime
         public struct HashJob : IJobParallelFor
         {
             [ReadOnly] public NativeArray<Particle> Ps;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
             [WriteOnly] public NativeArray<int2> Hashes;
 
             public void Execute(int i)
             {
-                int3 gridPos = PBF_Utils.GetCoord(Ps[i].Position);
-                int hash = PBF_Utils.GetKey(gridPos);
-                Hashes[i] = math.int2(hash, i);
+                int3 coord = PBF_Utils.GetCoord(Ps[i].Position);
+                // Sort by table slot rather than by cell coordinate: the run of one slot then holds
+                // every particle that hashes into it, which is exactly the range BuildCellTableJob
+                // writes. Keying by coordinate used to drop a run whose cell fell outside the
+                // window, and with it every neighbour those particles had.
+                Hashes[i] = math.int2(PBF_Utils.CellTableIndex(coord, CellBounds[0], CellBounds[1]), i);
             }
         }
 
@@ -204,37 +200,29 @@ namespace Slime
         public unsafe struct BuildCellTableJob : IJob
         {
             [ReadOnly] public NativeArray<int2> Hashes;
-            [ReadOnly] public NativeArray<Particle> Ps;
             [ReadOnly] public NativeArray<int3> CellBounds;
 
-            // Dense table: cell coord -> [start, end) into the hash-sorted index order.
-            // Empty cells hold int2.zero. Index with PBF_Utils.CellTableIndex / GetCellRange.
+            // Dense table: slot -> [start, end) into the hash-sorted index order.
+            // Empty slots hold int2.zero. Index with PBF_Utils.GetCellRange.
             [WriteOnly] public NativeArray<int2> CellTable;
 
             public void Execute()
             {
-                int3 cellMin = CellBounds[0];
                 int3 cellDims = CellBounds[1];
                 int count = cellDims.x * cellDims.y * cellDims.z;
                 // The table is sized for CellTableCap^3 but only the occupied span is ever indexed,
                 // so clear just that window instead of walking it cell by cell.
                 UnsafeUtility.MemClear(CellTable.GetUnsafePtr(), count * sizeof(int2));
 
+                // Hashes are sorted by slot, so a run is exactly one slot's particle range and the
+                // key is the slot itself - no coordinate lookup, and nothing can fall outside.
                 int currentKey = Hashes[0].x;
                 int start = 0;
                 for (int i = 1; i <= Hashes.Length; ++i)
                 {
                     if (i < Hashes.Length && Hashes[i].x == currentKey) continue;
 
-                    // every particle in a run shares one cell, so the first one locates it
-                    int3 cell = PBF_Utils.GetCoord(Ps[Hashes[start].y].Position);
-                    // Runs outside the bounds (non-finite positions) are left out of the table:
-                    // their wrapped index would otherwise address memory outside it. The run still
-                    // has to be closed, so only the write is skipped - jumping past the state
-                    // update below would keep the previous run's key and start, and every later
-                    // particle would then be recorded as a run of its own.
-                    if (!math.any(cell - cellMin < 0))
-                        CellTable[PBF_Utils.CellTableIndex(cell, cellMin, cellDims)] = new int2(start, i);
+                    CellTable[currentKey] = new int2(start, i);
 
                     if (i < Hashes.Length)
                     {
@@ -288,13 +276,19 @@ namespace Slime
                 {
                     ParticleController cl = Controllers[p.ID];
                     // float3 toCenter = cl.Center + new float3(0, cl.Radius * 0.3f, 0) - p.Position;
-                    float3 toCenter = cl.Center + new float3(0, cl.Radius * 0.05f, 0) - p.Position;
+                    // The lift is capped: a gather controller reaches across the whole scene, and
+                    // 5% of that radius would put the target hundreds of units up in the sky.
+                    float3 toCenter = cl.Center + new float3(0, math.min(cl.Radius * 0.05f, 1f), 0) - p.Position;
                     float len = math.length(toCenter);
 
                     if (len < cl.Radius)
                     {
                         // velocity += PBF_Utils.DeltaTime * 0.5f * math.max(0, 1 - len*len*0.01f) * MoveDir;
-                        velocity = math.lerp(cl.Velocity, velocity, math.lerp(1, len * 0.1f, cl.Concentration * 0.002f));
+                        // Saturated: past len = 10 the raw factor exceeds 1 and lerp extrapolates
+                        // away from the controller velocity, so a controller with a large radius -
+                        // gather pulls from anywhere - would fling its particles apart instead.
+                        velocity = math.lerp(cl.Velocity, velocity,
+                            math.lerp(1, math.saturate(len * 0.1f), cl.Concentration * 0.002f));
                         velocity += cl.Concentration * PBF_Utils.DeltaTime * math.min(1, len) *
                                     math.normalizesafe(toCenter);
                     }

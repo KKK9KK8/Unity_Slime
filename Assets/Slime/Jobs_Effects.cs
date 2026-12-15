@@ -38,13 +38,19 @@ namespace Slime
 
         /// <summary>
         /// Labels connected groups of particles with a union-find and writes the label into
-        /// Particle.ID. Particles are stored in cell-hash order, so one run of equal hashes is one
-        /// cell; a run is unioned internally and then linked to its three forward face neighbours,
-        /// which covers every adjacent pair of occupied cells exactly once.
+        /// Particle.ID. Every particle is binned into its own cell (side h) and linked to the
+        /// particles already found in that cell and in the three forward face neighbours, which
+        /// covers every adjacent pair of occupied cells exactly once.
         ///
         /// Two particles therefore end up in the same component when they share a cell or sit in
         /// face-adjacent cells, i.e. up to about 2.45 units apart - the same reach the flood fill
         /// over the density field had (cells of 0.5 plus a 0.98 support), at a fraction of the cost.
+        ///
+        /// The binning is its own hash map keyed by the true cell coordinate. It used to read the
+        /// solver's dense cell table, which is a fixed 64-cell window anchored at the lowest
+        /// occupied cell: a single particle flung far away dragged that window off the slime, every
+        /// link fell outside it, and the whole body shattered into one component per cell - and
+        /// because components drive the controllers, it could never be gathered back together.
         ///
         /// This replaces that flood fill, so components no longer depend on the grid and the surface
         /// can be rebuilt on the GPU without reading anything back.
@@ -54,16 +60,11 @@ namespace Slime
         {
             // Written: every particle gets the id of its component, or -1 when it has no position.
             public NativeArray<Particle> Particles;
-            // Cell hash per particle, sorted. Defines the runs the cell table was built from.
-            [ReadOnly] public NativeArray<int2> Hashes;
-            // Position the cell table binned each particle by; the solved position has moved on.
-            [ReadOnly] public NativeArray<float3> PosPredict;
-            [ReadOnly] public NativeArray<int2> CellTable;
-            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
-            [ReadOnly] public NativeArray<int3> CellBounds;
             // Scratch owned by the caller, one entry per particle.
             public NativeArray<int> Parent;
             public NativeArray<int> RootToId;
+            // Scratch owned by the caller: true cell coord -> first particle seen in it.
+            public NativeHashMap<int3, int> CellToParticle;
 
             public NativeList<Component> Components;
 
@@ -79,31 +80,34 @@ namespace Slime
                     Parent[i] = i;
                     RootToId[i] = -1;
                 }
+                CellToParticle.Clear();
 
-                int3 cellMin = CellBounds[0];
-                int3 cellDims = CellBounds[1];
-
-                int start = 0;
-                while (start < count)
+                // Pass 1 bins every particle. Pass 2 links them, because a forward neighbour is
+                // only in the map once pass 1 has seen it - linking while binning would connect a
+                // cell only when its neighbour happened to be visited first, which is why a
+                // compact blob used to come back as hundreds of separate components.
+                for (int i = 0; i < count; i++)
                 {
-                    int key = Hashes[start].x;
-                    int end = start + 1;
-                    while (end < count && Hashes[end].x == key) end++;
+                    float3 pos = Particles[i].Position;
+                    if (!math.all(math.isfinite(pos))) continue;
 
-                    // One run is one cell, so its particles lie within a cell diagonal of each other.
-                    for (int j = start + 1; j < end; j++)
-                        Union(start, j);
+                    int3 coord = PBF_Utils.GetCoord(pos);
+                    if (CellToParticle.TryGetValue(coord, out int first))
+                        Union(i, first);
+                    else
+                        CellToParticle.TryAdd(coord, i);
+                }
 
-                    float3 predict = PosPredict[start];
-                    if (math.all(math.isfinite(predict)))
-                    {
-                        int3 coord = PBF_Utils.GetCoord(predict);
-                        Link(start, coord + new int3(1, 0, 0), cellMin, cellDims);
-                        Link(start, coord + new int3(0, 1, 0), cellMin, cellDims);
-                        Link(start, coord + new int3(0, 0, 1), cellMin, cellDims);
-                    }
+                for (int i = 0; i < count; i++)
+                {
+                    float3 pos = Particles[i].Position;
+                    if (!math.all(math.isfinite(pos))) continue;
 
-                    start = end;
+                    // Forward face neighbours only: a diagonal gap must not glue two blobs together.
+                    int3 coord = PBF_Utils.GetCoord(pos);
+                    Link(i, coord + new int3(1, 0, 0));
+                    Link(i, coord + new int3(0, 1, 0));
+                    Link(i, coord + new int3(0, 0, 1));
                 }
 
                 for (int i = 0; i < count; i++)
@@ -147,18 +151,12 @@ namespace Slime
             }
 
             /// <summary>
-            /// Unions the run starting at a with the first particle of an occupied neighbour cell.
-            /// The bounds are checked here rather than through GetCellRange: that one wraps an
-            /// out-of-range cell back into the table, which would link two far apart blobs.
+            /// Unions particle a with the first particle found in an occupied neighbour cell.
             /// </summary>
-            private void Link(int a, int3 cell, int3 cellMin, int3 cellDims)
+            private void Link(int a, int3 cell)
             {
-                int3 local = cell - cellMin;
-                if (math.any(local < 0) || math.any(local >= cellDims)) return;
-
-                int2 range = CellTable[local.x + cellDims.x * (local.y + cellDims.y * local.z)];
-                if (range.y > range.x)
-                    Union(a, range.x);
+                if (CellToParticle.TryGetValue(cell, out int b))
+                    Union(a, b);
             }
 
             private int Find(int i)

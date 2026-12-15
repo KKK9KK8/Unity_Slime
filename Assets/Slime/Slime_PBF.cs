@@ -77,6 +77,12 @@ namespace Slime
                  "about 0.76). Keeps a small blob together even when its bounds are tiny.")]
         [SerializeField, Range(0.1f, 4f)] private float controllerRadiusMin = 1f;
 
+        [Tooltip("While gathering (P), a particle further than this from the blob being gathered onto is " +
+                 "moved to the edge of that range instead of being pulled back at the solver's speed cap " +
+                 "of 30 units per second - one that was flung out of the scene would otherwise take " +
+                 "minutes to return. 0 = never move anything, just pull.")]
+        [SerializeField, Min(0f)] private float gatherSnapDistance = 60f;
+
         [Tooltip("Only the controlled blob gets a face. Turn off to put a face on every blob again.")]
         [SerializeField] private bool eyesOnlyOnControlled = true;
 
@@ -154,6 +160,9 @@ namespace Slime
         // Union-find scratch for the particle level connected components, one entry per particle.
         private NativeArray<int> _ccaParent;
         private NativeArray<int> _ccaRootToId;
+        // Cell coord -> first particle in it, rebuilt by the CCA. Keyed by the true coordinate, so
+        // it cannot be dragged off the slime by an outlier the way the solver's dense table can.
+        private NativeHashMap<int3, int> _ccaCells;
         private NativeList<ParticleController> _controllerBuffer;
         private NativeList<ParticleController> _lastControllerBuffer;
         
@@ -263,6 +272,7 @@ namespace Slime
             _componentsBuffer = new NativeList<Effects.Component>(16, Allocator.Persistent);
             _ccaParent = new NativeArray<int>(particleNum, Allocator.Persistent);
             _ccaRootToId = new NativeArray<int>(particleNum, Allocator.Persistent);
+            _ccaCells = new NativeHashMap<int3, int>(particleNum, Allocator.Persistent);
             _controllerBuffer = new NativeList<ParticleController>(16, Allocator.Persistent);
             _controllerBuffer.Add(new ParticleController
             {
@@ -331,6 +341,7 @@ namespace Slime
             if (_componentsBuffer.IsCreated) _componentsBuffer.Dispose();
             if (_ccaParent.IsCreated) _ccaParent.Dispose();
             if (_ccaRootToId.IsCreated) _ccaRootToId.Dispose();
+            if (_ccaCells.IsCreated) _ccaCells.Dispose();
             if (_controllerBuffer.IsCreated) _controllerBuffer.Dispose();
             if (_lastControllerBuffer.IsCreated) _lastControllerBuffer.Dispose();
             if (_slimeInstances.IsCreated) _slimeInstances.Dispose();
@@ -612,12 +623,9 @@ namespace Slime
                 new Effects.ConnectComponentParticleJob
                 {
                     Particles = _particles,
-                    Hashes = _hashes,
-                    PosPredict = _posPredict,
-                    CellTable = _cellTable,
-                    CellBounds = _cellBounds,
                     Parent = _ccaParent,
                     RootToId = _ccaRootToId,
+                    CellToParticle = _ccaCells,
                     Components = _componentsBuffer,
                     BoundsPadding = ccaBoundsPadding,
                 }.Schedule().Complete();
@@ -680,6 +688,7 @@ namespace Slime
             handle = new Simulation_PBF.HashJob
             {
                 Ps = _particlesTemp,
+                CellBounds = _cellBounds,
                 Hashes = _hashes,
             }.Schedule(_particles.Length, batchCount, handle);
 
@@ -688,7 +697,6 @@ namespace Slime
             handle = new Simulation_PBF.BuildCellTableJob
             {
                 Hashes = _hashes,
-                Ps = _particlesTemp,
                 CellBounds = _cellBounds,
                 CellTable = _cellTable,
             }.Schedule(handle);
@@ -750,6 +758,17 @@ namespace Slime
 
             int controlled = SelectControlledComponent();
 
+            // Gathering is a request to become one blob, so every blob is pulled to the same point
+            // instead of to its own centre. Holding each one on its own centre - which is what this
+            // used to do, even while gathering - keeps them apart for good: they all arrive next to
+            // the player and sit there as separate balls that the density solve pushes apart.
+            float3 gatherCenter = controlled >= 0
+                ? _componentsBuffer[controlled].Center
+                : (float3)trans.position * PBF_Utils.InvScale;
+
+            if (_connect && gatherSnapDistance > 0f)
+                SnapStraysToGatherCenter(gatherCenter);
+
             for (int i = 0; i < _componentsBuffer.Length; i++)
             {
                 var component = _componentsBuffer[i];
@@ -760,18 +779,30 @@ namespace Slime
                 float3 center = component.Center;
                 if (extent.y < 3 * PBF_Utils.CellSize)
                     center.y += extent.y * PBF_Utils.Scale;
-                float3 toMain = 5 * math.normalizesafe((float3)trans.position * PBF_Utils.InvScale - center);
+
+                if (_connect && i != controlled)
+                {
+                    _controllerBuffer.Add(new ParticleController()
+                    {
+                        Center = gatherCenter,
+                        // Far enough to reach every particle this blob owns, wherever it ended up -
+                        // including one that was flung out of the scene and has been drifting since.
+                        Radius = math.distance(center, gatherCenter) + radius,
+                        Velocity = float3.zero,
+                        Concentration = concentration,
+                    });
+                    continue;
+                }
+
                 // The controlled blob keeps the full pull and follows the player; every other blob
                 // keeps a fraction of it, so it slumps into a puddle under gravity instead of
-                // collapsing into a flat pancake, and waits there to be collected. The gather key
-                // (P) is an explicit request to pull everything back in, so it overrides that.
-                float pull = i == controlled || _connect ? concentration : concentration * puddleConcentration;
+                // collapsing into a flat pancake, and waits there to be collected.
                 _controllerBuffer.Add(new ParticleController()
                 {
                     Center = center,
                     Radius = radius,
-                    Velocity = _connect ? toMain : float3.zero,
-                    Concentration = pull,
+                    Velocity = float3.zero,
+                    Concentration = i == controlled ? concentration : concentration * puddleConcentration,
                 });
             }
             if (_controllerBuffer.Length == 1) _connect = false;
@@ -779,6 +810,32 @@ namespace Slime
             RearrangeInstances(controlled);
             // Consumed by the controlled instance; never let it leak into a later tick.
             _snapEye = false;
+        }
+
+        /// <summary>
+        /// Moves particles that are further than gatherSnapDistance from the gather centre back to
+        /// the edge of that range. The solver caps a particle's speed at 30 units per second, so a
+        /// particle that was flung out of the scene would otherwise need minutes to come home and
+        /// the slime could not close up while the player waits for it.
+        ///
+        /// Runs on the main thread between job chains, where every buffer is free to write.
+        /// </summary>
+        private void SnapStraysToGatherCenter(float3 gatherCenter)
+        {
+            float limit = gatherSnapDistance;
+            float limitSq = limit * limit;
+
+            for (int i = 0; i < _particles.Length; i++)
+            {
+                Particle p = _particles[i];
+                float3 offset = p.Position - gatherCenter;
+                float distSq = math.lengthsq(offset);
+                if (!math.isfinite(distSq) || distSq <= limitSq) continue;
+
+                p.Position = gatherCenter + math.normalizesafe(offset) * (limit * 0.5f);
+                _particles[i] = p;
+                _velocityBuffer[i] = float3.zero;
+            }
         }
 
         /// <summary>
