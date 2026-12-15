@@ -1,5 +1,6 @@
 using Unity.Burst;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Jobs;
 using Unity.Mathematics;
 
@@ -10,10 +11,12 @@ namespace Slime
         public struct Component
         {
             public int ID;
+            // Simulation units, absolute. Bounds are padded by the caller so they keep matching the
+            // volume the density field used to report.
             public float3 Center;
             public float3 BoundsMin;
             public float3 BoundsMax;
-            public int CellCount;
+            public int ParticleCount;
 
             public Component(int id)
             {
@@ -21,7 +24,7 @@ namespace Slime
                 Center = float3.zero;
                 BoundsMin = new float3(float.MaxValue, float.MaxValue, float.MaxValue);
                 BoundsMax = new float3(float.MinValue, float.MinValue, float.MinValue);
-                CellCount = 0;
+                ParticleCount = 0;
             }
         }
 
@@ -33,233 +36,158 @@ namespace Slime
             public float LifeTime;
         }
 
+        /// <summary>
+        /// Labels connected groups of particles with a union-find and writes the label into
+        /// Particle.ID. Particles are stored in cell-hash order, so one run of equal hashes is one
+        /// cell; a run is unioned internally and then linked to its three forward face neighbours,
+        /// which covers every adjacent pair of occupied cells exactly once.
+        ///
+        /// Two particles therefore end up in the same component when they share a cell or sit in
+        /// face-adjacent cells, i.e. up to about 2.45 units apart - the same reach the flood fill
+        /// over the density field had (cells of 0.5 plus a 0.98 support), at a fraction of the cost.
+        ///
+        /// This replaces that flood fill, so components no longer depend on the grid and the surface
+        /// can be rebuilt on the GPU without reading anything back.
+        /// </summary>
         [BurstCompile]
-        public struct ConnectComponentBlockJob : IJob
+        public struct ConnectComponentParticleJob : IJob
         {
-            [ReadOnly] public NativeArray<int3> Keys;
-            [ReadOnly] public NativeHashMap<int3, int> GridLut;
-            [ReadOnly] public NativeArray<float> Grid;
-            [WriteOnly] public NativeArray<int> GridID;
-            public NativeList<Component> Components;
-            public float Threshold;
-            
-            public void Execute()
-            {
-                // Stale flags would make the flood fill skip live cells, so start from zeroed memory
-                var visited = new NativeArray<bool>(Grid.Length, Allocator.Temp, NativeArrayOptions.ClearMemory);
-                var stack = new NativeList<int3>(256, Allocator.Temp);
-                int2 off = new int2(1, 0);
-
-                for (int i = 0; i < Keys.Length; i++)
-                {
-                    int3 key = Keys[i];
-                    // one block offset lookup per block instead of one hash probe per cell
-                    int blockOffset = GridLut[key];
-                    for (int j = 0; j < 64; j++)
-                    {
-                        int seedIndex = blockOffset + j;
-                        if (!IsIdxValid(seedIndex, visited))
-                            continue;
-
-                        int3 coord = key * 4 + GetLocalCoord(j);
-                        int id = Components.Length;
-                        Component c = new Component(id);
-
-                        c = Visit(coord, seedIndex, id, c);
-
-                        stack.Add(coord + off.xyy);
-                        stack.Add(coord - off.xyy);
-                        stack.Add(coord + off.yxy);
-                        stack.Add(coord - off.yxy);
-                        stack.Add(coord + off.yyx);
-                        stack.Add(coord - off.yyx);
-
-                        while (stack.Length > 0)
-                        {
-                            int3 cur = stack[0];
-                            stack.RemoveAtSwapBack(0);
-                            if (!IsValid(cur, visited, out int index))
-                                continue;
-                            c = Visit(cur, index, id, c);
-
-                            stack.Add(cur + off.xyy);
-                            stack.Add(cur - off.xyy);
-                            stack.Add(cur + off.yxy);
-                            stack.Add(cur - off.yxy);
-                            stack.Add(cur + off.yyx);
-                            stack.Add(cur - off.yyx);
-                        }
-
-                        if (c.CellCount > 0)
-                        {
-                            c.Center = (c.BoundsMin + c.BoundsMax) * 0.5f;
-                            Components.Add(c);
-                        }
-                    }
-                }
-
-                stack.Dispose();
-                visited.Dispose();
-            }
-
-            private Component Visit(int3 coord, int index, int id, Component c)
-            {
-                GridID[index] = id;
-                c.CellCount++;
-                float3 cellCenter = (float3)coord + 0.5f;
-                c.BoundsMin = math.min(c.BoundsMin, cellCenter);
-                c.BoundsMax = math.max(c.BoundsMax, cellCenter);
-                return c;
-            }
-
-            private bool IsValid(int3 coord, NativeArray<bool> visited, out int index)
-            {
-                int3 key = coord >> 2;
-                if (!GridLut.TryGetValue(key, out int offset))
-                {
-                    index = 0;
-                    return false;
-                }
-                index = GetLocalIndex(coord & 3) + offset;
-                return IsIdxValid(index, visited);
-            }
-
-            private bool IsIdxValid(int idx, NativeArray<bool> visited)
-            {
-                if (visited[idx]) return false;
-                visited[idx] = true;
-                if (Grid[idx] < Threshold) return false;
-                return true;
-            }
-
-            private int3 GetLocalCoord(int i)
-            {
-                return new int3(i & 3, (i >> 2) & 3, (i >> 4) & 3);
-            }
-
-            private int GetLocalIndex(int3 coord)
-            {
-                return coord.x + 4 * (coord.y + 4 * coord.z);
-            }
-        }
-
-        [BurstCompile]
-        public struct ParticleIDJob : IJobParallelFor
-        {
-            [ReadOnly] public NativeHashMap<int3, int> GridLut;
-            [ReadOnly] public NativeArray<int> GridID;
+            // Written: every particle gets the id of its component, or -1 when it has no position.
             public NativeArray<Particle> Particles;
-            public float3 MinPos;
+            // Cell hash per particle, sorted. Defines the runs the cell table was built from.
+            [ReadOnly] public NativeArray<int2> Hashes;
+            // Position the cell table binned each particle by; the solved position has moved on.
+            [ReadOnly] public NativeArray<float3> PosPredict;
+            [ReadOnly] public NativeArray<int2> CellTable;
+            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
+            [ReadOnly] public NativeArray<int3> CellBounds;
+            // Scratch owned by the caller, one entry per particle.
+            public NativeArray<int> Parent;
+            public NativeArray<int> RootToId;
 
-            public void Execute(int index)
-            {
-                Particle p = Particles[index];
-                int3 coord = (int3)math.floor((p.Position - MinPos) / PBF_Utils.CellSize);
-                int3 key = coord >> 2;
-                if (GridLut.ContainsKey(key))
-                {
-                    int offset = GridLut[key];
-                    p.ID = GridID[offset + GetLocalIndex(coord & 3)];
-                }
-                else
-                {
-                    p.ID = 0;
-                }
-                Particles[index] = p;
-            }
-            
-            private int GetLocalIndex(int3 coord)
-            {
-                return coord.x + 4 * (coord.y + 4 * coord.z);
-            }
-        }
-        
-        public struct ConnectComponentArrayJob : IJob
-        {
-            [ReadOnly] public NativeArray<int3> Keys;
-            [ReadOnly] public NativeHashMap<int3, int> GridLut;
-            [ReadOnly] public NativeArray<float> Grid;
             public NativeList<Component> Components;
-            public float Threshold;
-            
+
+            // Grows the particle bounds to the volume the density field used to report, so the
+            // controller radius derived from them keeps its old magnitude.
+            public float BoundsPadding;
+
             public void Execute()
             {
-                var visited = new NativeArray<bool>(Grid.Length, Allocator.Temp);
-                var stack = new NativeList<int3>(256, Allocator.Temp);
-                int2 off = new int2(1, 0);
-
-                for (int i = 0; i < Keys.Length; i++)
+                int count = Particles.Length;
+                for (int i = 0; i < count; i++)
                 {
-                    int3 key = Keys[i];
-                    for (int j = 0; j < 64; j++)
-                    {
-                        var coord = key * 4 + GetLocalCoord(j);
-                        stack.Add(coord);
-
-                        float3 posSum = float3.zero;
-                        Component c = new Component(Components.Length);
-
-                        while (stack.Length > 0)
-                        {
-                            int3 cur = stack[0];
-                            stack.RemoveAtSwapBack(0);
-                            if (!IsValid(cur, visited))
-                                continue;
-                            c.CellCount++;
-                            float3 cellCenter = (float3)cur + 0.5f;
-                            posSum += cellCenter;
-                            c.BoundsMin = math.min(c.BoundsMin, cellCenter);
-                            c.BoundsMax = math.max(c.BoundsMax, cellCenter);
-
-                            stack.Add(cur + off.xyy);
-                            stack.Add(cur - off.xyy);
-                            stack.Add(cur + off.yxy);
-                            stack.Add(cur - off.yxy);
-                            stack.Add(cur + off.yyx);
-                            stack.Add(cur - off.yyx);
-                        }
-
-                        if (c.CellCount > 0)
-                        {
-                            c.Center = posSum / c.CellCount;
-                            Components.Add(c);
-                        }
-                    }
+                    Parent[i] = i;
+                    RootToId[i] = -1;
                 }
 
-                stack.Dispose();
-                visited.Dispose();
+                int3 cellMin = CellBounds[0];
+                int3 cellDims = CellBounds[1];
+
+                int start = 0;
+                while (start < count)
+                {
+                    int key = Hashes[start].x;
+                    int end = start + 1;
+                    while (end < count && Hashes[end].x == key) end++;
+
+                    // One run is one cell, so its particles lie within a cell diagonal of each other.
+                    for (int j = start + 1; j < end; j++)
+                        Union(start, j);
+
+                    float3 predict = PosPredict[start];
+                    if (math.all(math.isfinite(predict)))
+                    {
+                        int3 coord = PBF_Utils.GetCoord(predict);
+                        Link(start, coord + new int3(1, 0, 0), cellMin, cellDims);
+                        Link(start, coord + new int3(0, 1, 0), cellMin, cellDims);
+                        Link(start, coord + new int3(0, 0, 1), cellMin, cellDims);
+                    }
+
+                    start = end;
+                }
+
+                for (int i = 0; i < count; i++)
+                {
+                    Particle p = Particles[i];
+                    if (!math.all(math.isfinite(p.Position)))
+                    {
+                        p.ID = -1;
+                        Particles[i] = p;
+                        continue;
+                    }
+
+                    int root = Find(i);
+                    int id = RootToId[root];
+                    if (id < 0)
+                    {
+                        id = Components.Length;
+                        RootToId[root] = id;
+                        Components.Add(new Component(id));
+                    }
+
+                    Component c = Components[id];
+                    c.ParticleCount++;
+                    c.BoundsMin = math.min(c.BoundsMin, p.Position);
+                    c.BoundsMax = math.max(c.BoundsMax, p.Position);
+                    Components[id] = c;
+
+                    p.ID = id;
+                    Particles[i] = p;
+                }
+
+                float3 pad = new float3(BoundsPadding, BoundsPadding, BoundsPadding);
+                for (int i = 0; i < Components.Length; i++)
+                {
+                    Component c = Components[i];
+                    c.BoundsMin -= pad;
+                    c.BoundsMax += pad;
+                    c.Center = (c.BoundsMin + c.BoundsMax) * 0.5f;
+                    Components[i] = c;
+                }
             }
 
-            private bool IsValid(int3 coord, NativeArray<bool> visited)
+            /// <summary>
+            /// Unions the run starting at a with the first particle of an occupied neighbour cell.
+            /// The bounds are checked here rather than through GetCellRange: that one wraps an
+            /// out-of-range cell back into the table, which would link two far apart blobs.
+            /// </summary>
+            private void Link(int a, int3 cell, int3 cellMin, int3 cellDims)
             {
-                int3 key = coord >> 2;
-                if (!GridLut.ContainsKey(key)) return false;
-                int offset = GridLut[key];
-                int localIndex = GetLocalIndex(coord & 3);
-                return IsIdxValid(offset + localIndex, visited);
+                int3 local = cell - cellMin;
+                if (math.any(local < 0) || math.any(local >= cellDims)) return;
+
+                int2 range = CellTable[local.x + cellDims.x * (local.y + cellDims.y * local.z)];
+                if (range.y > range.x)
+                    Union(a, range.x);
             }
 
-            private bool IsIdxValid(int idx, NativeArray<bool> visited)
+            private int Find(int i)
             {
-                if (visited[idx]) return false;
-                visited[idx] = true;
-                if (Grid[idx] < Threshold) return false;
-                return true;
+                int root = i;
+                while (Parent[root] != root)
+                    root = Parent[root];
+                // Path compression, so later lookups stay flat.
+                while (Parent[i] != root)
+                {
+                    int next = Parent[i];
+                    Parent[i] = root;
+                    i = next;
+                }
+                return root;
             }
 
-            private int3 GetLocalCoord(int i)
+            private void Union(int a, int b)
             {
-                return new int3(i & 3, (i >> 2) & 3, (i >> 4) & 3);
-            }
-
-            private int GetLocalIndex(int3 coord)
-            {
-                return coord.x + 4 * (coord.y + 4 * coord.z);
+                int ra = Find(a);
+                int rb = Find(b);
+                if (ra == rb) return;
+                // Lowest index wins, so the label order follows the (cell sorted) particle order
+                // instead of the hash bucket order the block flood fill used.
+                if (ra < rb) Parent[rb] = ra;
+                else Parent[ra] = rb;
             }
         }
-        
-        
+
         [BurstCompile]
         public struct RayInsectJob : IJob
         {

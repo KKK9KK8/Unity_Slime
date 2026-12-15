@@ -11,6 +11,9 @@ namespace Slime
 {
     public class LMarchingCubes : System.IDisposable
     {
+        // Cells of the padded block gathered around one sparse block (8^3).
+        private const int PaddedBlock = 8 * 8 * 8;
+
         private NativeArray<int> _triangleConnectionTable;
         private NativeArray<int> _triangleVertCountTable;
         private NativeArray<int> _cubeEdgeFlags;
@@ -84,10 +87,17 @@ namespace Slime
             return mesh;
         }
 
-        public Mesh MarchingCubesParallel(NativeArray<int3> keys, NativeHashMap<int3, int> gridLut,
+        public unsafe Mesh MarchingCubesParallel(NativeArray<int3> keys, NativeHashMap<int3, int> gridLut,
             NativeArray<float> grid, float threshold, float scale = 1)
         {
-            var blockVertCount = new NativeArray<int>(keys.Length + 1, Allocator.TempJob);
+            int blockCount = keys.Length;
+            var blockVertCount = new NativeArray<int>(blockCount + 1, Allocator.TempJob);
+            // The counter and the generator both need the same padded 8^3 block, so the first pass
+            // gathers it once into this cache and the second pass reads it back instead of walking
+            // the 27 neighbours again.
+            var blockCache = new NativeArray<float>(blockCount * PaddedBlock, Allocator.TempJob);
+            float* cachePtr = (float*)blockCache.GetUnsafePtr();
+
             var handle = new TrianglesCounterJobs
             {
                 TriangleVertCountTable = _triangleVertCountTable,
@@ -96,15 +106,16 @@ namespace Slime
                 GridLut = gridLut,
                 Grid = grid,
                 BlockVertCount = blockVertCount,
+                BlockCache = cachePtr,
                 Threshold = threshold
-            }.Schedule(keys.Length, 32);
+            }.Schedule(blockCount, 32);
 
             new PrefixSum()
             {
                 BlockVertCount = blockVertCount
             }.Schedule(handle).Complete();
 
-            var totalVertCount = blockVertCount[keys.Length];
+            var totalVertCount = blockVertCount[blockCount];
             var vertices = new NativeArray<float3>(totalVertCount, Allocator.TempJob);
             var normals = new NativeArray<float3>(totalVertCount, Allocator.TempJob);
             var triangles = new NativeArray<int>(totalVertCount, Allocator.TempJob);
@@ -118,12 +129,13 @@ namespace Slime
                 GridLut = gridLut,
                 Grid = grid,
                 BlockVertPrefixSum = blockVertCount,
+                BlockCache = cachePtr,
                 Vertices = vertices,
                 Normals = normals,
                 Triangles = triangles,
                 Threshold = threshold,
                 Scale = scale,
-            }.Schedule(keys.Length, 32).Complete();
+            }.Schedule(blockCount, 32).Complete();
             
             var mesh = _mesh;
             if (vertices.Length > _lastVertexCount)
@@ -146,6 +158,7 @@ namespace Slime
             normals.Dispose();
             triangles.Dispose();
             blockVertCount.Dispose();
+            blockCache.Dispose();
             
             return mesh;
         }
@@ -161,19 +174,21 @@ namespace Slime
             [ReadOnly] public NativeArray<float> Grid;
             
             [WriteOnly] public NativeArray<int> BlockVertCount;
-            
+
+            // Padded block of this index, handed to the generator pass so the 27-neighbour gather
+            // runs once per block instead of twice.
+            [NativeDisableUnsafePtrRestriction] public float* BlockCache;
+
             public float Threshold;
 
             public void Execute(int index)
             {
-                float* block = stackalloc float[8 * 8 * 8];
+                float* block = BlockCache + index * PaddedBlock;
 
                 int3 key = Keys[index];
                 
-                for (int z = 0; z < 8; z++)
-                for (int y = 0; y < 8; y++)
-                for (int x = 0; x < 8; x++)
-                    block[GetBlockIndex(new int3(x, y, z))] = 0;
+                for (int i = 0; i < PaddedBlock; i++)
+                    block[i] = 0;
 
                 int3 minCoord = (key << 2) - 2;
                 for (int dz = -1; dz <= 1; ++dz)
@@ -181,15 +196,19 @@ namespace Slime
                 for (int dx = -1; dx <= 1; ++dx)
                 {
                     int3 nKey = key + new int3(dx, dy, dz);
-                    if (!GridLut.ContainsKey(nKey)) continue;
+                    if (!GridLut.TryGetValue(nKey, out int nOff)) continue;
 
-                    int nOff = GridLut[nKey];
-                    for (int j = 0; j < 64; j++)
+                    // Only the local cells of the neighbour that land inside [key*4-2, key*4+6):
+                    // d=-1 -> j=2..3, d=0 -> j=0..3, d=1 -> j=0..1.
+                    int lz0 = dz < 0 ? 2 : 0, lz1 = dz > 0 ? 1 : 3;
+                    int ly0 = dy < 0 ? 2 : 0, ly1 = dy > 0 ? 1 : 3;
+                    int lx0 = dx < 0 ? 2 : 0, lx1 = dx > 0 ? 1 : 3;
+                    for (int lz = lz0; lz <= lz1; ++lz)
+                    for (int ly = ly0; ly <= ly1; ++ly)
+                    for (int lx = lx0; lx <= lx1; ++lx)
                     {
-                        int3 coord = (nKey * 4) + GetLocalCoord(j) - minCoord;
-                        if (math.any(coord < 0) || math.any(coord >= 8))
-                            continue;
-                        block[GetBlockIndex(coord)] = Grid[nOff + j];
+                        int3 coord = (nKey << 2) + new int3(lx, ly, lz) - minCoord;
+                        block[GetBlockIndex(coord)] = Grid[nOff + lx + 4 * (ly + 4 * lz)];
                     }
                 }
 
@@ -402,6 +421,8 @@ namespace Slime
             [ReadOnly] public NativeHashMap<int3, int> GridLut;
             [ReadOnly] public NativeArray<float> Grid;
             [ReadOnly] public NativeArray<int> BlockVertPrefixSum;
+            // Padded block gathered by the counter pass.
+            [NativeDisableUnsafePtrRestriction] public float* BlockCache;
             
             [WriteOnly, NativeDisableParallelForRestriction] public NativeArray<float3> Vertices;
             [WriteOnly, NativeDisableParallelForRestriction] public NativeArray<float3> Normals;
@@ -416,29 +437,9 @@ namespace Slime
                     
                 float* weights = stackalloc float[8];
                 int* indices = stackalloc int[3];
-                float* block = stackalloc float[8 * 8 * 8];
-                
-                UnsafeUtility.MemClear(block, 8 * 8 * 8 * sizeof(float));
+                float* block = BlockCache + index * PaddedBlock;
 
                 int3 minCoord = (key << 2) - 2;
-                for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                for (int dx = -1; dx <= 1; ++dx)
-                {
-                    int3 nKey = key + new int3(dx, dy, dz);
-                    if (!GridLut.ContainsKey(nKey)) continue;
-
-                    int nOff = GridLut[nKey];
-                    for (int j = 0; j < 64; j++)
-                    {
-                        int3 coord = (nKey * 4) + GetLocalCoord(j) - minCoord;
-                        if (math.any(coord < 0) || math.any(coord >= 8))
-                            continue;
-
-                        block[GetBlockIndex(coord)] = Grid[nOff + j];
-                    }
-                }
-
                 int offset = BlockVertPrefixSum[index];
                 for (int z = 1; z < 6; z++)
                 for (int y = 1; y < 6; y++)

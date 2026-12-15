@@ -42,6 +42,21 @@ namespace Slime
         [Tooltip("How many FixedUpdate ticks between two connected-component passes. 1 = every tick.")]
         [SerializeField, Min(1)] private int ccaInterval = 1;
         private int _ccaTick;
+
+        [Tooltip("Grows the component bounds so the controller radius keeps the magnitude it had when " +
+                 "components were measured on the density field. 0.55 reproduces the old radius on a " +
+                 "resting blob; 0 = use the raw particle bounds.")]
+        [SerializeField, Range(0f, 2f)] private float ccaBoundsPadding = 0.55f;
+
+        [Tooltip("Solver substeps per FixedUpdate tick. 2 is the tuned default; 1 halves the solver " +
+                 "cost but makes the slime softer and more compressible.")]
+        [SerializeField, Range(1, 4)] private int substeps = 2;
+
+        [Tooltip("How many FixedUpdate ticks between two surface rebuilds. 1 = every tick. The mesh, " +
+                 "density field, components and bubbles all keep their previous state in between, " +
+                 "so the slime only looks lower-frequency, never wrong.")]
+        [SerializeField, Min(1)] private int surfaceInterval = 1;
+        private int _surfaceTick;
         
         [SerializeField] private Mesh faceMesh;
         [SerializeField] private Material faceMat;
@@ -90,7 +105,9 @@ namespace Slime
         private NativeList<int> _bubblesPoolBuffer;
         
         private NativeList<Effects.Component> _componentsBuffer;
-        private NativeArray<int> _gridIDBuffer;
+        // Union-find scratch for the particle level connected components, one entry per particle.
+        private NativeArray<int> _ccaParent;
+        private NativeArray<int> _ccaRootToId;
         private NativeList<ParticleController> _controllerBuffer;
         private NativeList<ParticleController> _lastControllerBuffer;
         
@@ -176,7 +193,8 @@ namespace Slime
             _hashes = new NativeArray<int2>(particleNum, Allocator.Persistent);
             
             _componentsBuffer = new NativeList<Effects.Component>(16, Allocator.Persistent);
-            _gridIDBuffer = new NativeArray<int>(gridCells, Allocator.Persistent);
+            _ccaParent = new NativeArray<int>(particleNum, Allocator.Persistent);
+            _ccaRootToId = new NativeArray<int>(particleNum, Allocator.Persistent);
             _controllerBuffer = new NativeList<ParticleController>(16, Allocator.Persistent);
             _controllerBuffer.Add(new ParticleController
             {
@@ -242,7 +260,8 @@ namespace Slime
             if (_bubblesBuffer.IsCreated) _bubblesBuffer.Dispose();
             if (_bubblesPoolBuffer.IsCreated) _bubblesPoolBuffer.Dispose();
             if (_componentsBuffer.IsCreated) _componentsBuffer.Dispose();
-            if (_gridIDBuffer.IsCreated) _gridIDBuffer.Dispose();
+            if (_ccaParent.IsCreated) _ccaParent.Dispose();
+            if (_ccaRootToId.IsCreated) _ccaRootToId.Dispose();
             if (_controllerBuffer.IsCreated) _controllerBuffer.Dispose();
             if (_lastControllerBuffer.IsCreated) _lastControllerBuffer.Dispose();
             if (_slimeInstances.IsCreated) _slimeInstances.Dispose();
@@ -289,7 +308,7 @@ namespace Slime
             Probe.BeginFixedStep();
             Probe.Begin(PerfStage.FixedTotal);
 
-            for (int i = 0; i < 2; i++)
+            for (int i = 0; i < substeps; i++)
             {
                 Profiler.BeginSample("Simulate");
                 Probe.Begin(PerfStage.Simulate);
@@ -298,7 +317,9 @@ namespace Slime
                 Profiler.EndSample();
             }
 
-            Surface();
+            _surfaceTick++;
+            if (surfaceInterval <= 1 || _surfaceTick % surfaceInterval == 0)
+                Surface();
             
             Probe.Begin(PerfStage.Control);
             Control();
@@ -338,8 +359,10 @@ namespace Slime
             {
                 Ps = _particles,
                 MeanPos = _particlesTemp,
+                GMatrix = _covBuffer,
                 DropletRadius = _dropletRadiusBuffer,
                 IsolatedDropletRadius = dropletRadius,
+                ComputeCovariance = useAnisotropic,
                 CellTable = _cellTable,
                 CellBounds = _cellBounds,
             }.Schedule(_particles.Length, batchCount);
@@ -348,11 +371,7 @@ namespace Slime
             {
                 handle = new Reconstruction.ComputeCovarianceJob
                 {
-                    Ps = _particles,
-                    MeanPos = _particlesTemp,
                     GMatrix = _covBuffer,
-                    CellTable = _cellTable,
-                    CellBounds = _cellBounds,
                 }.Schedule(_particles.Length, batchCount, handle);
             }
 
@@ -389,7 +408,6 @@ namespace Slime
             new Reconstruction.ClearGridJob
             {
                 Grid = _gridBuffer,
-                GridID = _gridIDBuffer,
             }.Schedule(blockNum, batchCount).Complete();
 
             new Reconstruction.ColorBlockJob()
@@ -505,25 +523,18 @@ namespace Slime
             if (ccaInterval <= 1 || _ccaTick % ccaInterval == 0)
             {
                 _componentsBuffer.Clear();
-                handle = new Effects.ConnectComponentBlockJob()
+                new Effects.ConnectComponentParticleJob
                 {
-                    Keys = keys,
-                    Grid = _gridBuffer,
-                    GridLut = _gridLut,
-                    Components = _componentsBuffer,
-                    GridID = _gridIDBuffer,
-                    Threshold = 1e-4f,
-                }.Schedule(handle);
-
-                handle = new Effects.ParticleIDJob()
-                {
-                    GridLut = _gridLut,
-                    GridID = _gridIDBuffer,
                     Particles = _particles,
-                    MinPos = minPos,
-                }.Schedule(_particles.Length, batchCount, handle);
-
-                handle.Complete();
+                    Hashes = _hashes,
+                    PosPredict = _posPredict,
+                    CellTable = _cellTable,
+                    CellBounds = _cellBounds,
+                    Parent = _ccaParent,
+                    RootToId = _ccaRootToId,
+                    Components = _componentsBuffer,
+                    BoundsPadding = ccaBoundsPadding,
+                }.Schedule().Complete();
             }
 
             Profiler.EndSample();
@@ -549,14 +560,12 @@ namespace Slime
 
             _gridBuffer.Dispose();
             _gridTempBuffer.Dispose();
-            _gridIDBuffer.Dispose();
             _blockBuffer.Dispose();
 
             _gridCapacity = capacity;
             int gridCells = PBF_Utils.GridSize * capacity;
             _gridBuffer = new NativeArray<float>(gridCells, Allocator.Persistent);
             _gridTempBuffer = new NativeArray<float>(gridCells, Allocator.Persistent);
-            _gridIDBuffer = new NativeArray<int>(gridCells, Allocator.Persistent);
             _blockBuffer = new NativeArray<int4>(capacity, Allocator.Persistent);
 
             Debug.LogWarning($"[Slime] surface grid grew {oldCapacity} -> {capacity} blocks ({blockCount} needed). " +
@@ -653,12 +662,13 @@ namespace Slime
             for (int i = 0; i < _componentsBuffer.Length; i++)
             {
                 var component = _componentsBuffer[i];
+                // Half extent in simulation units; components are measured on particles now.
                 float3 extent = component.BoundsMax - component.Center;
-                // float radius = math.max(extent.x , math.max(extent.y, extent.z)) * PBF_Utils.CellSize * 1.5f;
-                float radius = math.max(1, (extent.x + extent.y + extent.z) * PBF_Utils.CellSize * 0.6f);
-                float3 center = minPos + component.Center * PBF_Utils.CellSize;
-                if (extent.y < 3)
-                    center.y += extent.y * PBF_Utils.Scale * PBF_Utils.CellSize;
+                // float radius = math.max(extent.x , math.max(extent.y, extent.z)) * 1.5f;
+                float radius = math.max(1, (extent.x + extent.y + extent.z) * 0.6f);
+                float3 center = component.Center;
+                if (extent.y < 3 * PBF_Utils.CellSize)
+                    center.y += extent.y * PBF_Utils.Scale;
                 float3 toMain = 5 * math.normalizesafe((float3)trans.position * PBF_Utils.InvScale - center);
                 _controllerBuffer.Add(new ParticleController()
                 {
@@ -951,9 +961,9 @@ namespace Slime
                 for (var i = 0; i < _componentsBuffer.Length; i++)
                 {
                     var c = _componentsBuffer[i];
-                    var size = (c.BoundsMax - c.BoundsMin) * PBF_Utils.Scale * PBF_Utils.CellSize;
-                    var center = c.Center * PBF_Utils.Scale * PBF_Utils.CellSize;
-                    Gizmos.DrawWireCube(_bounds.min + (Vector3)center, size);
+                    var size = (c.BoundsMax - c.BoundsMin) * PBF_Utils.Scale;
+                    var center = c.Center * PBF_Utils.Scale;
+                    Gizmos.DrawWireCube((Vector3)center, size);
                 }
                 
                 for (var i = 0; i < _slimeInstances.Length; i++)

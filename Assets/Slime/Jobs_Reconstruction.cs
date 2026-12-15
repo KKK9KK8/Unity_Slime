@@ -28,6 +28,12 @@ namespace Slime
             }
         }
 
+        /// <summary>
+        /// Mean position, droplet radius and the raw covariance of every particle from a single
+        /// neighbourhood pass. The covariance is accumulated as second moments about the particle's
+        /// own position, so it comes out of the same loop as the mean instead of costing a second
+        /// 27-cell sweep.
+        /// </summary>
         [BurstCompile]
         public struct ComputeMeanPosJob : IJobParallelFor
         {
@@ -37,9 +43,12 @@ namespace Slime
             [ReadOnly] public NativeArray<int3> CellBounds;
 
             [WriteOnly] public NativeArray<Particle> MeanPos;
+            // Raw covariance about the particle itself; ComputeCovarianceJob turns it into GMatrix.
+            [WriteOnly] public NativeArray<float4x4> GMatrix;
             // Per particle: radius of the droplet added around it, 0 when it renders on its own.
             [WriteOnly] public NativeArray<float> DropletRadius;
             public float IsolatedDropletRadius;
+            public bool ComputeCovariance;
 
             public void Execute(int i)
             {
@@ -50,6 +59,7 @@ namespace Slime
                 int3 cellDims = CellBounds[1];
                 float rho = 0.0f;
                 float3 posSum = float3.zero;
+                float3x3 secondMoment = float3x3.zero;
                 int neighbours = 0;
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
@@ -59,66 +69,56 @@ namespace Slime
                     for (int j = range.x; j < range.y; j++)
                     {
                         float3 neighborPos = Ps[j].Position;
-                        float3 dir = pos - neighborPos;
+                        float3 dir = neighborPos - pos;
                         float r2 = math.lengthsq(dir);
                         if (r2 > PBF_Utils.h2) continue;
 
                         float w = PBF_Utils.SmoothingKernelPoly6(r2);
                         rho += w;
-                        posSum += neighborPos * w;
+                        posSum += dir * w;
+                        if (ComputeCovariance) secondMoment += OutDot(dir) * w;
                         if (r2 > 1e-10f) neighbours++;
                     }
                 }
 
-                p.Position = rho > 1e-5f ? posSum / rho : pos;
+                p.Position = rho > 1e-5f ? pos + posSum / rho : pos;
                 MeanPos[i] = p;
+
+                // sum of w*(d - mean)^T(d - mean) with mean = posSum/rho expands to
+                // secondMoment - posSum*posSum^T / rho; offsets stay small, so this is well conditioned
+                float3x3 cov = rho > 1e-5f ? secondMoment - OutDot(posSum) / rho : float3x3.zero;
+                GMatrix[i] = new float4x4(new float4(cov.c0, 0f), new float4(cov.c1, 0f), new float4(cov.c2, 0f),
+                    new float4(0f, 0f, 0f, 1f));
 
                 // A particle with fewer than three neighbours cannot lift the density field to the
                 // surface threshold by itself, so it gets a droplet that shrinks with each neighbour.
                 int missing = PBF_Utils.DropletNeighbours - neighbours;
                 DropletRadius[i] = missing > 0 ? IsolatedDropletRadius * missing / PBF_Utils.DropletNeighbours : 0f;
             }
+
+            private static float3x3 OutDot(float3 a)
+            {
+                return new float3x3(
+                    a.x * a.x, a.x * a.y, a.x * a.z,
+                    a.y * a.x, a.y * a.y, a.y * a.z,
+                    a.z * a.x, a.z * a.y, a.z * a.z
+                );
+            }
         }
 
+        /// <summary>
+        /// Turns the raw covariance written by <see cref="ComputeMeanPosJob"/> into the anisotropy
+        /// matrix the splat uses. No neighbourhood access, so it is a pure per-particle post pass.
+        /// </summary>
         [BurstCompile]
         public struct ComputeCovarianceJob : IJobParallelFor
         {
-            [ReadOnly] public NativeArray<Particle> Ps;
-            [ReadOnly] public NativeArray<Particle> MeanPos;
-            [ReadOnly] public NativeArray<int2> CellTable;
-            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
-            [ReadOnly] public NativeArray<int3> CellBounds;
-
-            [WriteOnly] public NativeArray<float4x4> GMatrix;
+            public NativeArray<float4x4> GMatrix;
 
             public void Execute(int i)
             {
-                float3 pos = Ps[i].Position;
-                int3 coord = PBF_Utils.GetCoord(pos);
-                int3 cellMin = CellBounds[0];
-                int3 cellDims = CellBounds[1];
-
-                float3 meanPos = MeanPos[i].Position;
-                float rho = 0.0f;
-                float3x3 cov = float3x3.zero;
-
-                for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                for (int dx = -1; dx <= 1; ++dx)
-                {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
-                    for (int j = range.x; j < range.y; j++)
-                    {
-                        float3 neighborPos = Ps[j].Position;
-                        float3 dir = neighborPos - meanPos;
-                        float r2 = math.lengthsq(dir);
-                        if (r2 > PBF_Utils.h2) continue;
-
-                        float w = PBF_Utils.SmoothingKernelPoly6(r2);
-                        cov += OutDot(dir) * w;
-                        rho += w;
-                    }
-                }
+                float4x4 raw = GMatrix[i];
+                float3x3 cov = new float3x3(raw.c0.xyz, raw.c1.xyz, raw.c2.xyz);
 
                 // A lone (or twice stacked) particle has a zero covariance; dividing by its zero
                 // trace would give NaN, which silently drops all of its density from the splat
@@ -138,15 +138,6 @@ namespace Slime
                     0, 0, 0, 1
                 );
             }
-
-            private float3x3 OutDot(float3 a)
-            {
-                return new float3x3(
-                    a.x * a.x, a.x * a.y, a.x * a.z,
-                    a.y * a.x, a.y * a.y, a.y * a.z,
-                    a.z * a.x, a.z * a.y, a.z * a.z
-                );
-            }
         }
 
         /// <summary>
@@ -158,16 +149,12 @@ namespace Slime
         public struct ClearGridJob : IJobParallelFor
         {
             [WriteOnly, NativeDisableParallelForRestriction] public NativeArray<float> Grid;
-            [WriteOnly, NativeDisableParallelForRestriction] public NativeArray<int> GridID;
 
             public void Execute(int i)
             {
                 int offset = i * PBF_Utils.GridSize;
                 for (int j = 0; j < PBF_Utils.GridSize; j++)
-                {
                     Grid[offset + j] = 0;
-                    GridID[offset + j] = -1;
-                }
             }
         }
 
@@ -194,9 +181,8 @@ namespace Slime
                     for (int bx = blockMin.x; bx <= blockMax.x; ++bx)
                     {
                         int3 key = new int3(bx, by, bz);
-                        if (GridLut.ContainsKey(key)) continue;
-                        GridLut.TryAdd(key, ptr * PBF_Utils.GridSize);
-                        ptr++;
+                        // TryAdd probes once; ContainsKey followed by TryAdd probed twice per candidate.
+                        if (GridLut.TryAdd(key, ptr * PBF_Utils.GridSize)) ptr++;
                     }
                 }
             }
@@ -381,7 +367,9 @@ namespace Slime
             [ReadOnly] public NativeArray<int3> CellBounds;
             [ReadOnly] public NativeSlice<int3> Keys;
 
-            [WriteOnly, NativeDisableParallelForRestriction]
+            // Every block owns its 64 slots and ClearGridJob zeroed them, so the splat accumulates
+            // straight into the grid instead of into a per-block scratch buffer.
+            [NativeDisableParallelForRestriction]
             public NativeArray<float> Grid;
 
             public bool UseAnisotropic;
@@ -392,9 +380,6 @@ namespace Slime
                 int3 block = Keys[i];
                 int3 basePos = PBF_Utils.GetCoord(MinPos);
                 int3 blockMin = (block * 2) + basePos;
-                // int3 blockMax = (block * 2 + 1) + basePos;
-
-                var blockTemp = new NativeArray<float>(PBF_Utils.GridSize, Allocator.Temp);
 
                 var offset = GridLut[block];
                 int3 cellMin = CellBounds[0];
@@ -422,16 +407,10 @@ namespace Slime
                             float r2 = math.lengthsq(dir);
                             if (r2 > PBF_Utils.h2) continue;
 
-                            float density = PBF_Utils.SmoothingKernelPoly6(r2);
-                            blockTemp[GetLocalIndex(gx, gy, gz)] += density;
+                            Grid[offset + GetLocalIndex(gx, gy, gz)] += PBF_Utils.SmoothingKernelPoly6(r2);
                         }
                     }
                 }
-
-                for (int j = 0; j < PBF_Utils.GridSize; j++)
-                    Grid[offset + j] = blockTemp[j];
-
-                blockTemp.Dispose();
             }
 
             private int GetLocalIndex(int x, int y, int z)
@@ -544,7 +523,7 @@ namespace Slime
         }
 
         [BurstCompile]
-        public struct GridBlurJob : IJobParallelFor
+        public unsafe struct GridBlurJob : IJobParallelFor
         {
             [ReadOnly] public NativeArray<int3> Keys;
             [ReadOnly] public NativeHashMap<int3, int> GridLut;
@@ -553,55 +532,54 @@ namespace Slime
             [WriteOnly, NativeDisableParallelForRestriction]
             public NativeArray<float> GridWrite;
 
+            // sum of the 3x3x3 weights 1 - 0.5*|d|: 1 + 6*0.5 + 12*(1-0.5*sqrt2) + 8*(1-0.5*sqrt3)
+            private const float WeightSum = 1f + 3f + 12f * (1f - 0.5f * 1.41421356f) + 8f * (1f - 0.5f * 1.73205081f);
+
             public void Execute(int i)
             {
                 int3 key = Keys[i];
 
-                if (!GridLut.ContainsKey(key))
+                if (!GridLut.TryGetValue(key, out int offset))
                     return;
 
-                var block = new NativeArray<float>(6 * 6 * 6, Allocator.Temp);
+                float* block = stackalloc float[6 * 6 * 6];
 
+                // The blur reads coords [key*4-1, key*4+5): six cells per axis. A neighbour at offset
+                // d only contributes the local cells of its own block that land inside that window
+                // (d=-1 -> j=3, d=0 -> j=0..3, d=1 -> j=0), so the inner loops stay inside those
+                // instead of walking all 64 cells of all 27 blocks and discarding most of them.
                 int3 minCoord = key * 4 - 1;
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx)
                 {
                     int3 nKey = key + new int3(dx, dy, dz);
-                    if (!GridLut.ContainsKey(nKey)) continue;
+                    if (!GridLut.TryGetValue(nKey, out int nOff)) continue;
 
-                    int nOff = GridLut[nKey];
-                    for (int j = 0; j < PBF_Utils.GridSize; j++)
+                    int lz0 = dz < 0 ? 3 : 0, lz1 = dz > 0 ? 0 : 3;
+                    int ly0 = dy < 0 ? 3 : 0, ly1 = dy > 0 ? 0 : 3;
+                    int lx0 = dx < 0 ? 3 : 0, lx1 = dx > 0 ? 0 : 3;
+                    for (int lz = lz0; lz <= lz1; ++lz)
+                    for (int ly = ly0; ly <= ly1; ++ly)
+                    for (int lx = lx0; lx <= lx1; ++lx)
                     {
-                        int3 coord = (nKey << 2) + GetLocalCoord(j) - minCoord;
-                        if (math.any(coord < 0) || math.any(coord >= 6))
-                            continue;
-
-                        block[GetBlockIndex(coord)] = GridRead[nOff + j];
+                        int3 coord = (nKey << 2) + new int3(lx, ly, lz) - minCoord;
+                        block[GetBlockIndex(coord)] = GridRead[nOff + lx + 4 * (ly + 4 * lz)];
                     }
                 }
 
-                int offset = GridLut[key];
                 for (int j = 0; j < PBF_Utils.GridSize; j++)
                 {
                     int3 coord = GetLocalCoord(j) + 1;
 
                     float sum = 0;
-                    float weight = 0;
                     for (int dz = -1; dz <= 1; ++dz)
                     for (int dy = -1; dy <= 1; ++dy)
                     for (int dx = -1; dx <= 1; ++dx)
-                    {
-                        int3 nCoord = coord + new int3(dx, dy, dz);
+                        sum += block[GetBlockIndex(coord + new int3(dx, dy, dz))];
 
-                        sum += block[GetBlockIndex(nCoord)];
-                        weight += 1 - 0.5f * math.length(new float3(dx, dy, dz));
-                    }
-
-                    GridWrite[offset + j] = sum / weight;
+                    GridWrite[offset + j] = sum / WeightSum;
                 }
-
-                block.Dispose();
             }
 
             private static int3 GetLocalCoord(int index)

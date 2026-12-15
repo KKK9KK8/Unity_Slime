@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using Unity.Burst;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Jobs;
 using Unity.Mathematics;
 
@@ -200,7 +201,7 @@ namespace Slime
         }
 
         [BurstCompile]
-        public struct BuildCellTableJob : IJob
+        public unsafe struct BuildCellTableJob : IJob
         {
             [ReadOnly] public NativeArray<int2> Hashes;
             [ReadOnly] public NativeArray<Particle> Ps;
@@ -215,8 +216,9 @@ namespace Slime
                 int3 cellMin = CellBounds[0];
                 int3 cellDims = CellBounds[1];
                 int count = cellDims.x * cellDims.y * cellDims.z;
-                for (int i = 0; i < count; ++i)
-                    CellTable[i] = int2.zero;
+                // The table is sized for CellTableCap^3 but only the occupied span is ever indexed,
+                // so clear just that window instead of walking it cell by cell.
+                UnsafeUtility.MemClear(CellTable.GetUnsafePtr(), count * sizeof(int2));
 
                 int currentKey = Hashes[0].x;
                 int start = 0;
