@@ -68,6 +68,15 @@ namespace Slime
                  "thickness until the player comes to collect them.")]
         [SerializeField, Range(0f, 1f)] private float puddleConcentration = 0.15f;
 
+        [Tooltip("Controller radius = max(controllerRadiusMin, sum of the blob's half extents * " +
+                 "controllerRadiusScale), in simulation units. A particle further than the radius from the " +
+                 "controller centre gets no pull at all, so a long thin blob loses its ends when this is small.")]
+        [SerializeField, Range(0.1f, 2f)] private float controllerRadiusScale = 0.6f;
+
+        [Tooltip("Lower bound for the controller radius, in simulation units (rest particle spacing is " +
+                 "about 0.76). Keeps a small blob together even when its bounds are tiny.")]
+        [SerializeField, Range(0.1f, 4f)] private float controllerRadiusMin = 1f;
+
         [Tooltip("Only the controlled blob gets a face. Turn off to put a face on every blob again.")]
         [SerializeField] private bool eyesOnlyOnControlled = true;
 
@@ -747,7 +756,7 @@ namespace Slime
                 // Half extent in simulation units; components are measured on particles now.
                 float3 extent = component.BoundsMax - component.Center;
                 // float radius = math.max(extent.x , math.max(extent.y, extent.z)) * 1.5f;
-                float radius = math.max(1, (extent.x + extent.y + extent.z) * 0.6f);
+                float radius = math.max(controllerRadiusMin, (extent.x + extent.y + extent.z) * controllerRadiusScale);
                 float3 center = component.Center;
                 if (extent.y < 3 * PBF_Utils.CellSize)
                     center.y += extent.y * PBF_Utils.Scale;
@@ -1100,6 +1109,113 @@ namespace Slime
                 _controllerBuffer[controllerID] = controller;
             }
         }
+
+        #region GM API
+
+        /// <summary>
+        /// Read-only view of the simulation state, for debug UI. Safe to read from Update or OnGUI:
+        /// every job chain is completed inside FixedUpdate, so nothing is in flight on the worker
+        /// threads while the main thread is here.
+        /// </summary>
+        public int ParticleCount => _particles.IsCreated ? _particles.Length : 0;
+
+        public int ComponentCount => _componentsBuffer.IsCreated ? _componentsBuffer.Length : 0;
+
+        public int ControlledParticleCount =>
+            _componentsBuffer.IsCreated && _controlledComponent >= 0 && _controlledComponent < _componentsBuffer.Length
+                ? _componentsBuffer[_controlledComponent].ParticleCount
+                : 0;
+
+        public int MeshVertexCount => _mesh == null ? 0 : _mesh.vertexCount;
+
+        public int GridCapacity => _gridCapacity;
+
+        public int FaceCount => _faceComponents.Count;
+
+        public bool Gathering => _connect;
+
+        /// <summary>Same as the P key: pull every blob back into one.</summary>
+        public void RequestGather() => _connect = true;
+
+        /// <summary>Same as the R key: hand control to the blob closest to the player right now.</summary>
+        public void RequestControlToNearest() => ForceControlToNearest();
+
+        /// <summary>
+        /// Throws every particle into a random box around <paramref name="center"/> (world units) and
+        /// gives it an outward velocity, so the slime shatters into fragments the player has to walk
+        /// over and collect again. <paramref name="speed"/> is in world units per second.
+        /// </summary>
+        public void Scatter(Vector3 center, float halfExtent, float speed, int seed)
+        {
+            if (!_particles.IsCreated || !_velocityBuffer.IsCreated) return;
+
+            float3 c = (float3)center * PBF_Utils.InvScale;
+            float half = math.max(0.01f, halfExtent * PBF_Utils.InvScale);
+            float v = speed * PBF_Utils.InvScale;
+            var rng = new Unity.Mathematics.Random((uint)math.max(1, seed));
+
+            for (int i = 0; i < _particles.Length; i++)
+            {
+                float3 offset = new float3(rng.NextFloat(-half, half), rng.NextFloat(0f, half * 0.6f), rng.NextFloat(-half, half));
+                var p = _particles[i];
+                p.Position = c + offset;
+                _particles[i] = p;
+                _velocityBuffer[i] = math.normalizesafe(offset, new float3(0f, 1f, 0f)) * v;
+            }
+        }
+
+        /// <summary>
+        /// Pushes the particles around <paramref name="center"/> (world units) away from it.
+        /// <paramref name="strength"/> is in world units per second at the centre and fades to zero at
+        /// the radius.
+        /// </summary>
+        public void AddRadialImpulse(Vector3 center, float radius, float strength)
+        {
+            if (!_particles.IsCreated || !_velocityBuffer.IsCreated) return;
+
+            float3 c = (float3)center * PBF_Utils.InvScale;
+            float r = math.max(0.01f, radius * PBF_Utils.InvScale);
+            float s = strength * PBF_Utils.InvScale;
+
+            for (int i = 0; i < _particles.Length; i++)
+            {
+                float3 d = _particles[i].Position - c;
+                float len = math.length(d);
+                if (len > r) continue;
+                _velocityBuffer[i] += math.normalizesafe(d, new float3(0f, 1f, 0f)) * (s * (1f - len / r));
+            }
+        }
+
+        /// <summary>
+        /// Puts the particles back into the initial cube, stops them and drops the player on top of
+        /// it. Same layout as Initialize, so tuning always starts from a known shape.
+        /// </summary>
+        public void ResetParticles()
+        {
+            if (!_particles.IsCreated) return;
+
+            float half = PBF_Utils.Width / 2.0f;
+            float3 sum = float3.zero;
+            for (int i = 0; i < PBF_Utils.Width / 2; i++)
+            for (int j = 0; j < PBF_Utils.Width; j++)
+            for (int k = 0; k < PBF_Utils.Width; k++)
+            {
+                int idx = i * PBF_Utils.Width * PBF_Utils.Width + j * PBF_Utils.Width + k;
+                float3 position = new float3(k - half, j, i - half) * 0.5f;
+                _particles[idx] = new Particle { Position = position, ID = 0 };
+                sum += position;
+            }
+
+            if (_velocityBuffer.IsCreated)
+                for (int i = 0; i < _velocityBuffer.Length; i++)
+                    _velocityBuffer[i] = float3.zero;
+
+            _connect = false;
+            if (trans != null)
+                trans.position = (Vector3)(sum / _particles.Length * PBF_Utils.Scale);
+        }
+
+        #endregion
 
         private void Bubbles()
         {
