@@ -394,7 +394,7 @@ namespace Slime
             AddParam(_slime, "maxFaces", PerfGroup, "最多几张脸", 1f, 32f,
                 "关闭“只给受控团画脸”时的脸上限。");
 
-            AddParam(_slime, "renderMode", DebugGroup, "渲染模式", 0f, 1f, "粒子 / 表面。");
+            AddParam(_slime, "renderMode", DebugGroup, "渲染模式", 0f, 2f, "F2 切换 CPU Marching Cubes 和 GPU 光线步进。");
             AddParam(_slime, "bubbleSpeed", DebugGroup, "气泡速度", 0f, 1f, "气泡上升速度。");
             AddParam(_slime, "eyesOnlyOnControlled", DebugGroup, "只给受控团画脸", 0f, 1f,
                 "关掉后每个团都可能有一张脸。");
@@ -684,8 +684,13 @@ namespace Slime
                 _frameMsAvg, _frameMsMax, fps));
             InfoRow("粒子", string.Format(Inv, "{0}  团 {1}  受控团 {2}",
                 _slime.ParticleCount, _slime.ComponentCount, _slime.ControlledParticleCount));
-            InfoRow("表面", string.Format(Inv, "块 {0} / 容量 {1}  顶点 {2}",
-                _slime.blockNum, _slime.GridCapacity, _slime.MeshVertexCount));
+            InfoRow("CPU / 物理步", string.Format(Inv, "合计 {0:F2} ms   表面 {1:F2} ms",
+                _slime.FixedCpuMs, _slime.SurfaceCpuMs));
+            if (_slime.ActiveRenderMode == Slime_PBF.RenderMode.GpuSurface)
+                InfoRow("GPU 表面", $"块 {_slime.blockNum} / {GpuSlimeSurface.Capacity}   计时仅含提交");
+            else if (_slime.ActiveRenderMode == Slime_PBF.RenderMode.Surface)
+                InfoRow("CPU MC", $"块 {_slime.blockNum} / {_slime.GridCapacity}  顶点 {_slime.MeshVertexCount}");
+            else InfoRow("粒子", "已跳过表面重建");
             InfoRow("其他", string.Format(Inv, "气泡 {0}  脸 {1}  聚拢 {2}",
                 _slime.bubblesNum, _slime.FaceCount, _slime.Gathering ? "开" : "关"));
         }
@@ -814,7 +819,9 @@ namespace Slime
                 for (int i = 0; i < names.Length; i++)
                 {
                     bool on = names[i] == current;
-                    if (GUILayout.Toggle(on, names[i], "Button", GUILayout.Width(96f)) && !on)
+                    string label = type == typeof(Slime_PBF.RenderMode)
+                        ? (i == 0 ? "粒子" : i == 1 ? "CPU MC" : "GPU") : names[i];
+                    if (GUILayout.Toggle(on, label, "Button", GUILayout.Width(76f)) && !on)
                     {
                         param.Field.SetValue(param.Target, Enum.Parse(type, names[i]));
                         break;

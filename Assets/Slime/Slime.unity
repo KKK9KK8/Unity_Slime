@@ -403,7 +403,7 @@ MonoBehaviour:
   particleMat: {fileID: 2100000, guid: 4e01afce185c2ac44a725af23a4255a1, type: 2}
   bubblesMat: {fileID: 2100000, guid: ce752de8464cea54b9724b7da5a541b6, type: 2}
   trans: {fileID: 749757894}
-  renderMode: 1
+  renderMode: 2
   blockNum: 0
   bubblesNum: 0
   minPos:

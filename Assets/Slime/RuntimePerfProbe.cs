@@ -25,6 +25,7 @@ namespace Slime
         Cca,
         Control,
         Bubbles,
+        GpuSubmit,
         Count,
     }
 
@@ -49,6 +50,8 @@ namespace Slime
         private static readonly double MsPerTick = 1000.0 / Stopwatch.Frequency;
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         private static int _steps;
+        private static readonly string[] ModeNames = Enum.GetNames(typeof(Slime_PBF.RenderMode));
+        private static Slime_PBF.RenderMode _mode;
 
         private readonly FrameTiming[] _timings = new FrameTiming[1];
         private readonly List<float>[] _stageHist = new List<float>[StageCount];
@@ -68,8 +71,9 @@ namespace Slime
         #region Static sampling API
 
         /// <summary>Call once at the top of each fixed step.</summary>
-        public static void BeginFixedStep()
+        public static void BeginFixedStep(Slime_PBF.RenderMode activeMode)
         {
+            _mode = activeMode;
             _steps++;
         }
 
@@ -132,6 +136,7 @@ namespace Slime
                 _writer.Write(',');
                 _writer.Write(StageNames[i]);
             }
+            _writer.Write(",renderMode");
             _writer.WriteLine();
 
             // Keep simulating/rendering while the window is unfocused, otherwise the timeline stalls.
@@ -186,6 +191,7 @@ namespace Slime
                 if (_frame >= _warmup && steps > 0) _stageHist[i].Add(ms);
             }
 
+            _row.Append(',').Append(ModeNames[(int)_mode]);
             _writer.WriteLine(_row.ToString());
 
             if (_frame >= _warmup)

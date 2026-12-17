@@ -4,6 +4,7 @@ using Unity.Jobs;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Profiling;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using Probe = Slime.RuntimePerfProbe;
 
 namespace Slime
@@ -14,7 +15,8 @@ namespace Slime
         public enum RenderMode
         {
             Particles,
-            Surface,
+            Surface, // Original CPU Marching Cubes, serialized value 1
+            GpuSurface,
         }
         
         private struct SlimeInstance
@@ -103,9 +105,8 @@ namespace Slime
                  "cost but makes the slime softer and more compressible.")]
         [SerializeField, Range(1, 4)] private int substeps = 2;
 
-        [Tooltip("How many FixedUpdate ticks between two surface rebuilds. 1 = every tick. The mesh, " +
-                 "density field, components and bubbles all keep their previous state in between, " +
-                 "so the slime only looks lower-frequency, never wrong.")]
+        [Tooltip("Fixed steps per surface rebuild and component update. 1 = every step. " +
+                 "Changing renderers refreshes the surface immediately without advancing component tracking.")]
         [SerializeField, Min(1)] private int surfaceInterval = 1;
         private int _surfaceTick;
         
@@ -117,7 +118,16 @@ namespace Slime
         [SerializeField] private Material bubblesMat;
         
         public Transform trans;
-        public RenderMode renderMode = RenderMode.Surface;
+        [Tooltip("Surface = CPU Marching Cubes. GpuSurface = compute + raymarch. F2 switches between them.")]
+        public RenderMode renderMode = RenderMode.GpuSurface;
+        public RenderMode ActiveRenderMode { get; private set; }
+        public double FixedCpuMs { get; private set; }
+        public double SurfaceCpuMs { get; private set; }
+        private RenderMode? _requestedMode;
+        private GpuSlimeSurface _gpu;
+        private bool _rebuild;
+        private long _fixedTicks, _surfaceTicks;
+        private int _samples;
         public int blockNum;
         public int bubblesNum;
         public float3 minPos;
@@ -177,6 +187,12 @@ namespace Slime
         private float3 _velocityY = float3.zero;
         private Bounds _bounds;
         private Vector3 _velocity = Vector3.zero;
+        private Rigidbody _playerBody;
+        private float _playerClearance;
+        private bool _particlesRelocated;
+        private int _mergedPasses;
+        private int _gatherTicks;
+        private const int RequiredMergedPasses = 5;
 
         private LMarchingCubes _marchingCubes;
         private Mesh _mesh;
@@ -215,6 +231,14 @@ namespace Slime
         /// </summary>
         private void Initialize()
         {
+            _playerBody = trans.GetComponent<Rigidbody>();
+            // PBF has a floor at world y=0 even beyond the finite Plane collider.
+            // Use a relative offset, independent of how far the player has already fallen.
+            var playerCollider = trans.GetComponent<Collider>();
+            _playerClearance = playerCollider != null
+                ? Mathf.Max(PBF_Utils.Scale, trans.position.y - playerCollider.bounds.min.y)
+                : PBF_Utils.Scale;
+
             _particles = new NativeArray<Particle>(PBF_Utils.Num, Allocator.Persistent);
             float half = PBF_Utils.Width / 2.0f;
             for (int i = 0; i < PBF_Utils.Width / 2; i++)
@@ -253,14 +277,6 @@ namespace Slime
             
             _bubblesBuffer  = new NativeArray<Effects.Bubble>(PBF_Utils.BubblesCount, Allocator.Persistent);
             _bubblesPoolBuffer = new NativeList<int>(PBF_Utils.BubblesCount, Allocator.Persistent);
-            for (int i = 0; i < PBF_Utils.BubblesCount; ++i)
-            {
-                _bubblesBuffer[i] = new Effects.Bubble()
-                {
-                    LifeTime = -1,
-                };
-                _bubblesPoolBuffer.Add(i);
-            }
 
             _cellTable = new NativeArray<int2>(
                 PBF_Utils.CellTableCap * PBF_Utils.CellTableCap * PBF_Utils.CellTableCap, Allocator.Persistent);
@@ -283,7 +299,12 @@ namespace Slime
             });
             _lastControllerBuffer = new NativeList<ParticleController>(16, Allocator.Persistent);
 
-            _marchingCubes = new LMarchingCubes();
+            foreach (string arg in System.Environment.GetCommandLineArgs())
+            {
+                if (arg == "-slime-surface=mc") renderMode = RenderMode.Surface;
+                if (arg == "-slime-surface=gpu") renderMode = RenderMode.GpuSurface;
+                if (arg == "-slime-surface=particles") renderMode = RenderMode.Particles;
+            }
 
             _particlePosBuffer = new ComputeBuffer(particleNum, sizeof(float) * 4);
             _particleCovBuffer = new ComputeBuffer(particleNum, sizeof(float) * 16);
@@ -311,6 +332,54 @@ namespace Slime
                     Extent = colliders[i].bounds.extents * PBF_Utils.InvScale + Vector3.one,
                 };
             }
+        }
+
+        private void OnDisable()
+        {
+            _gpu?.Dispose();
+            _gpu = null;
+            _requestedMode = null;
+        }
+
+        private bool SelectRenderer()
+        {
+            if (_requestedMode == renderMode) return false;
+            _requestedMode = renderMode;
+            _gpu?.Dispose();
+            _gpu = null;
+            ActiveRenderMode = renderMode;
+            if (renderMode == RenderMode.GpuSurface)
+            {
+                try
+                {
+                    _gpu = new GpuSlimeSurface();
+                    _gpu.Initialize(_particlePosBuffer, _bubblesDataBuffer, mat, faceMat);
+                }
+                catch (System.Exception e)
+                {
+                    _gpu?.Dispose();
+                    _gpu = null;
+                    ActiveRenderMode = RenderMode.Surface;
+                    Debug.LogWarning($"[Slime] GPU unavailable, using Marching Cubes. {e.Message}", this);
+                }
+            }
+            if (ActiveRenderMode == RenderMode.Surface)
+            {
+                _marchingCubes ??= new LMarchingCubes();
+                // Each backend has its own bubble simulation. Do not resume stale bubbles
+                // at their pre-switch positions after the slime has moved.
+                _bubblesPoolBuffer.Clear();
+                for (int i = 0; i < _bubblesBuffer.Length; i++)
+                {
+                    _bubblesBuffer[i] = new Effects.Bubble { LifeTime = -1 };
+                    _bubblesPoolBuffer.Add(i);
+                }
+            }
+            blockNum = bubblesNum = _samples = 0;
+            _fixedTicks = _surfaceTicks = 0;
+            SurfaceCpuMs = FixedCpuMs = 0;
+            Debug.Log($"[Slime] Active renderer {ActiveRenderMode}", this);
+            return true;
         }
 
         private void OnDestroy()
@@ -362,19 +431,22 @@ namespace Slime
 
             HandleMouseInteraction();
 
-            if (renderMode == RenderMode.Particles)
+            if (Input.GetKeyDown(KeyCode.F2))
+                renderMode = renderMode == RenderMode.GpuSurface ? RenderMode.Surface : RenderMode.GpuSurface;
+            if (!_requestedMode.HasValue) return;
+            if (ActiveRenderMode == RenderMode.Particles)
             {
                 Graphics.DrawMeshInstancedProcedural(particleMesh, 0, particleMat, _bounds, PBF_Utils.Num);
-            }
-            else if (renderMode == RenderMode.Surface)
-            {
-                if (_mesh != null)
-                    Graphics.DrawMesh(_mesh, Matrix4x4.TRS(_bounds.min, Quaternion.identity, Vector3.one), mat, 0);
-
-                Graphics.DrawMeshInstancedProcedural(particleMesh, 0, bubblesMat, _bounds, PBF_Utils.BubblesCount);
+                return;
             }
 
-            if (concentration > 5)
+            if (_gpu != null)
+                _gpu.Draw(_bounds, concentration > 5 ? faceMesh : null);
+            else if (_mesh != null)
+                Graphics.DrawMesh(_mesh, Matrix4x4.TRS(_bounds.min, Quaternion.identity, Vector3.one), mat, 0);
+            Graphics.DrawMeshInstancedProcedural(particleMesh, 0, bubblesMat, _bounds, PBF_Utils.BubblesCount);
+
+            if (_gpu == null && concentration > 5)
             {
                 for (int i = 0; i < _slimeInstances.Length; i++)
                 {
@@ -401,7 +473,11 @@ namespace Slime
                 if (!_particles.IsCreated) return;
             }
 
-            Probe.BeginFixedStep();
+            long start = Stopwatch.GetTimestamp();
+            if (trans.position.y < 0f)
+                PlacePlayer(trans.position);
+            bool switched = SelectRenderer();
+            Probe.BeginFixedStep(ActiveRenderMode);
             Probe.Begin(PerfStage.FixedTotal);
 
             for (int i = 0; i < substeps; i++)
@@ -414,40 +490,75 @@ namespace Slime
             }
 
             _surfaceTick++;
-            if (surfaceInterval <= 1 || _surfaceTick % surfaceInterval == 0)
-                Surface();
-            
+            bool scheduled = surfaceInterval <= 1 || _surfaceTick % surfaceInterval == 0;
+            _rebuild = switched || scheduled || _particlesRelocated;
+            if (_rebuild)
+            {
+                long surfaceStart = Stopwatch.GetTimestamp();
+                Probe.Begin(PerfStage.SurfaceTotal);
+                if (ActiveRenderMode == RenderMode.Surface)
+                    Surface();
+                else
+                {
+                    // The CPU needs only an AABB for draw culling, never a copy of the field.
+                    new Reconstruction.CalcBoundsJob { Ps = _particles, Bounds = _boundsBuffer }.Run();
+                    float blockSize = PBF_Utils.CellSize * 4;
+                    minPos = math.floor(_boundsBuffer[0] / blockSize) * blockSize;
+                    maxPos = math.ceil(_boundsBuffer[1] / blockSize) * blockSize;
+                    if (_gpu != null)
+                    {
+                        Profiler.BeginSample("Slime.GPU.Rebuild");
+                        Probe.Begin(PerfStage.GpuSubmit);
+                        _gpu.Rebuild(_particles, _velocityBuffer, useAnisotropic, threshold, dropletRadius,
+                            bubbleSpeed * 0.01f, viscosityStrength / 50, minPos.y);
+                        Probe.End(PerfStage.GpuSubmit);
+                        Profiler.EndSample();
+                        blockNum = _gpu.Blocks;
+                        bubblesNum = _gpu.LivingBubbles;
+                    }
+                }
+                Probe.End(PerfStage.SurfaceTotal);
+                _surfaceTicks += Stopwatch.GetTimestamp() - surfaceStart;
+                if (scheduled || _particlesRelocated) TrackComponents();
+            }
+
             Probe.Begin(PerfStage.Control);
             Control();
             Probe.End(PerfStage.Control);
-            
-            Probe.Begin(PerfStage.Bubbles);
-            Bubbles();
-            Probe.End(PerfStage.Bubbles);
-            
-            bubblesNum = PBF_Utils.BubblesCount - _bubblesPoolBuffer.Length;
-            
-            if (renderMode == RenderMode.Particles)
+
+            if (ActiveRenderMode == RenderMode.Surface)
+            {
+                Probe.Begin(PerfStage.Bubbles);
+                Bubbles();
+                Probe.End(PerfStage.Bubbles);
+                bubblesNum = PBF_Utils.BubblesCount - _bubblesPoolBuffer.Length;
+                _bubblesDataBuffer.SetData(_bubblesBuffer);
+            }
+            else if (_gpu != null)
+            {
+                if (_rebuild) _gpu.ProjectEyes();
+            }
+            else
             {
                 _particlePosBuffer.SetData(_particles);
                 particleMat.SetInt("_Aniso", 0);
             }
-            else
-                _bubblesDataBuffer.SetData(_bubblesBuffer);
-            
-            _bounds = new Bounds()
-            {
-                min = minPos * PBF_Utils.Scale,
-                max = maxPos * PBF_Utils.Scale
-            };
 
+            _bounds.SetMinMax(minPos * PBF_Utils.Scale, maxPos * PBF_Utils.Scale);
+            if (ActiveRenderMode != RenderMode.Surface) _bounds.Expand(0.8f);
             Probe.End(PerfStage.FixedTotal);
+            _fixedTicks += Stopwatch.GetTimestamp() - start;
+            if (++_samples == 30)
+            {
+                double ms = 1000.0 / Stopwatch.Frequency / _samples;
+                FixedCpuMs = _fixedTicks * ms;
+                SurfaceCpuMs = _surfaceTicks * ms;
+                _fixedTicks = _surfaceTicks = _samples = 0;
+            }
         }
 
         private void Surface()
         {
-            Probe.Begin(PerfStage.SurfaceTotal);
-
             Profiler.BeginSample("Render");
             Probe.Begin(PerfStage.Render);
 
@@ -614,10 +725,15 @@ namespace Slime
             Profiler.EndSample();
             Probe.End(PerfStage.MarchingCubes);
             
+            keys.Dispose();
+        }
+
+        private void TrackComponents()
+        {
             Profiler.BeginSample("CCA");
             Probe.Begin(PerfStage.Cca);
             _ccaTick++;
-            if (ccaInterval <= 1 || _ccaTick % ccaInterval == 0)
+            if (_particlesRelocated || ccaInterval <= 1 || _ccaTick % ccaInterval == 0)
             {
                 _componentsBuffer.Clear();
                 new Effects.ConnectComponentParticleJob
@@ -629,14 +745,21 @@ namespace Slime
                     Components = _componentsBuffer,
                     BoundsPadding = ccaBoundsPadding,
                 }.Schedule().Complete();
+                _particlesRelocated = false;
+
+                // Only freshly measured, sustained connectivity completes a recall.
+                // Fragments can touch for a single step and then separate again.
+                if (_connect)
+                {
+                    bool allTogether = _componentsBuffer.Length == 1 &&
+                                       _componentsBuffer[0].ParticleCount == _particles.Length;
+                    _mergedPasses = allTogether ? _mergedPasses + 1 : 0;
+                    if (_mergedPasses >= RequiredMergedPasses) _connect = false;
+                }
             }
 
             Profiler.EndSample();
             Probe.End(PerfStage.Cca);
-
-            keys.Dispose();
-
-            Probe.End(PerfStage.SurfaceTotal);
         }
 
         /// <summary>
@@ -752,6 +875,43 @@ namespace Slime
             handle.Complete();
         }
 
+        // Teleporting a falling rigidbody without cancelling its downward speed can
+        // send it straight through the ground again on the next physics step.
+        private void PlacePlayer(Vector3 position)
+        {
+            position.y = Mathf.Max(position.y, _playerClearance);
+            _playerBody.position = position;
+            trans.position = position;
+            _velocity = _playerBody.linearVelocity;
+            if (_velocity.y < 0f)
+            {
+                _velocity.y = 0f;
+                _playerBody.linearVelocity = _velocity;
+            }
+        }
+
+        // If the direct pull is blocked by a step or wall, aim over its top.
+        // Use the same padded boxes as the solver so no particle has to cross a solid.
+        private float3 GatherTarget(float3 from, float3 destination)
+        {
+            float3 delta = destination - from;
+            float distance = math.length(delta);
+            if (distance < 0.01f) return destination;
+            float3 direction = delta / distance;
+            var ray = new Ray(from + direction * 0.01f, direction);
+            // Farther walls require a steeper pull to clear the top against gravity.
+            float lift = PBF_Utils.h + distance * math.saturate(-gravity / math.max(concentration, 0.01f));
+            float3 target = destination;
+            for (int i = 0; i < _colliderBuffer.Length; i++)
+            {
+                var box = _colliderBuffer[i];
+                var bounds = new Bounds(box.Center, 2f * box.Extent);
+                if (bounds.IntersectRay(ray, out float hit) && hit < distance - 0.01f)
+                    target.y = math.max(target.y, box.Center.y + box.Extent.y + lift);
+            }
+            return target;
+        }
+
         private void Control()
         {
             _controllerBuffer.Clear();
@@ -766,6 +926,7 @@ namespace Slime
                 ? _componentsBuffer[controlled].Center
                 : (float3)trans.position * PBF_Utils.InvScale;
 
+            if (_connect) _gatherTicks++;
             if (_connect && gatherSnapDistance > 0f)
                 SnapStraysToGatherCenter(gatherCenter);
 
@@ -782,12 +943,15 @@ namespace Slime
 
                 if (_connect && i != controlled)
                 {
+                    // Give the normal pull time to collect free fragments before routing strays.
+                    bool routing = _gatherTicks * Time.fixedDeltaTime > 1.5f;
+                    float3 target = routing ? GatherTarget(component.Center, gatherCenter) : gatherCenter;
+                    // Cover the whole fragment plus the vertical offset in ApplyForceJob.
+                    float reach = routing ? math.length(extent) + PBF_Utils.h : radius;
                     _controllerBuffer.Add(new ParticleController()
                     {
-                        Center = gatherCenter,
-                        // Far enough to reach every particle this blob owns, wherever it ended up -
-                        // including one that was flung out of the scene and has been drifting since.
-                        Radius = math.distance(center, gatherCenter) + radius,
+                        Center = target,
+                        Radius = math.distance(center, target) + reach,
                         Velocity = float3.zero,
                         Concentration = concentration,
                     });
@@ -805,7 +969,6 @@ namespace Slime
                     Concentration = i == controlled ? concentration : concentration * puddleConcentration,
                 });
             }
-            if (_controllerBuffer.Length == 1) _connect = false;
 
             RearrangeInstances(controlled);
             // Consumed by the controlled instance; never let it leak into a later tick.
@@ -914,7 +1077,7 @@ namespace Slime
                 _snapEye = true;
                 // The player drives a rigidbody, so hand that rigidbody to the new blob instead of
                 // dragging the blob across the scene to where the old one was.
-                trans.position = (Vector3)(_componentsBuffer[target].Center * PBF_Utils.Scale);
+                PlacePlayer(_componentsBuffer[target].Center * PBF_Utils.Scale);
                 if (logControlSwitch)
                     Debug.Log($"[Slime] control -> component {target} ({_componentsBuffer[target].ParticleCount} particles, " +
                               $"distance {DistanceToComponent(_componentsBuffer[target], playerPos):F2}), " +
@@ -964,7 +1127,7 @@ namespace Slime
             _controlledComponent = nearest;
             _ticksSinceControlSwitch = 0;
             _snapEye = true;
-            trans.position = (Vector3)(_componentsBuffer[nearest].Center * PBF_Utils.Scale);
+            PlacePlayer(_componentsBuffer[nearest].Center * PBF_Utils.Scale);
         }
 
         /// <summary>
@@ -1135,7 +1298,12 @@ namespace Slime
                 slime.Dir = Vector3.Slerp(slime.Dir, new Vector3(slime.Dir.x, 0, slime.Dir.z), speed);
 
             // A face nobody can see does not need to be traced onto the surface.
-            if (controlled || !eyesOnlyOnControlled)
+            if (_gpu != null && _rebuild && (controlled || !eyesOnlyOnControlled))
+            {
+                slime.Pos = controller.Center; // Keep a current starting point when switching back to MC.
+                _gpu.QueueFace(controller.Center, slime.Dir, 0.2f * math.sqrt(slime.Radius * PBF_Utils.Scale));
+            }
+            else if (ActiveRenderMode == RenderMode.Surface && (controlled || !eyesOnlyOnControlled))
             {
                 // Same field the mesh is extracted from, so the eye stays on the visible surface.
                 new Effects.RayInsectJob
@@ -1183,7 +1351,7 @@ namespace Slime
                 ? _componentsBuffer[_controlledComponent].ParticleCount
                 : 0;
 
-        public int MeshVertexCount => _mesh == null ? 0 : _mesh.vertexCount;
+        public int MeshVertexCount => ActiveRenderMode != RenderMode.Surface || _mesh == null ? 0 : _mesh.vertexCount;
 
         public int GridCapacity => _gridCapacity;
 
@@ -1192,7 +1360,11 @@ namespace Slime
         public bool Gathering => _connect;
 
         /// <summary>Same as the P key: pull every blob back into one.</summary>
-        public void RequestGather() => _connect = true;
+        public void RequestGather()
+        {
+            if (!_connect) _mergedPasses = _gatherTicks = 0;
+            _connect = true;
+        }
 
         /// <summary>Same as the R key: hand control to the blob closest to the player right now.</summary>
         public void RequestControlToNearest() => ForceControlToNearest();
@@ -1206,6 +1378,9 @@ namespace Slime
         {
             if (!_particles.IsCreated || !_velocityBuffer.IsCreated) return;
 
+            // The old component IDs and controllers refer to the pre-scatter positions.
+            _particlesRelocated = true;
+            _mergedPasses = _gatherTicks = 0;
             float3 c = (float3)center * PBF_Utils.InvScale;
             float half = math.max(0.01f, halfExtent * PBF_Utils.InvScale);
             float v = speed * PBF_Utils.InvScale;
@@ -1216,6 +1391,7 @@ namespace Slime
                 float3 offset = new float3(rng.NextFloat(-half, half), rng.NextFloat(0f, half * 0.6f), rng.NextFloat(-half, half));
                 var p = _particles[i];
                 p.Position = c + offset;
+                p.ID = -1;
                 _particles[i] = p;
                 _velocityBuffer[i] = math.normalizesafe(offset, new float3(0f, 1f, 0f)) * v;
             }
@@ -1268,8 +1444,9 @@ namespace Slime
                     _velocityBuffer[i] = float3.zero;
 
             _connect = false;
-            if (trans != null)
-                trans.position = (Vector3)(sum / _particles.Length * PBF_Utils.Scale);
+            _mergedPasses = 0;
+            _particlesRelocated = true;
+            PlacePlayer(sum / _particles.Length * PBF_Utils.Scale);
         }
 
         #endregion
@@ -1317,7 +1494,7 @@ namespace Slime
         void HandleMouseInteraction()
         {
             if (Input.GetKeyDown(KeyCode.P))
-                _connect = true;
+                RequestGather();
             
             if (Input.GetKeyDown(KeyCode.R))
                 ForceControlToNearest();
@@ -1334,7 +1511,7 @@ namespace Slime
             //     _velocityY = new float3(0, 3, 0);
             // else
             //     _velocityY = pos.y > 1e-5f ? _velocityY + new float3(0, -5f, 0) * Time.deltaTime : float3.zero;
-            _velocity = trans.GetComponent<Rigidbody>().linearVelocity;
+            _velocity = _playerBody.linearVelocity;
             // pos += _velocity * Time.deltaTime;
             // pos.y = Mathf.Max(0, pos.y);
             // trans.position = pos;
@@ -1352,7 +1529,7 @@ namespace Slime
 
             Gizmos.color = Color.yellow;
             Gizmos.DrawWireCube(_bounds.center, _bounds.size);
-            if (gridDebug)
+            if (gridDebug && ActiveRenderMode == RenderMode.Surface)
             {
                 Gizmos.color = Color.blue;
                 for (var i = 0; i < blockNum; i++)

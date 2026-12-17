@@ -14,7 +14,7 @@
                 "RenderType" = "Transparent"
             }
             ZWrite Off
-            ZTest On
+            ZTest Always // ClipBehindOpaqueScene ignores the shell.
             Blend SrcAlpha OneMinusSrcAlpha
             
             HLSLPROGRAM
@@ -25,6 +25,7 @@
             #pragma enable_d3d11_debug_symbols
             
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "SlimeEffectDepth.hlsl"
 
             // matches the structure of our data on the CPU side
             struct Bubble
@@ -66,6 +67,7 @@
 
             float4 frag (v2f i) : SV_Target 
             {
+                ClipBehindOpaqueScene(i.pos);
                 float3 L = GetMainLight().direction;
                 float3 V = normalize(_WorldSpaceCameraPos - i.worldPos);
                 float NoL = max(0, dot(L, i.normal));

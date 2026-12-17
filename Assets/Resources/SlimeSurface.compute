@@ -1,0 +1,413 @@
+#pragma kernel Clear
+#pragma kernel Bin
+#pragma kernel Smooth
+#pragma kernel Allocate
+#pragma kernel ClearField
+#pragma kernel Project
+#pragma kernel Blur
+#pragma kernel Pack
+#pragma kernel Bubbles
+#pragma kernel Eyes
+
+// Simulation coordinates, h = 1, two voxels per smoothing radius.
+// Hash slots hold an index + 1. A separate chain bins particles for the SPH kernels.
+struct Particle { float3 pos; int id; };
+struct Kernel { float3 mean; float droplet; float3x3 transform; };
+struct Bubble { float3 pos; float radius; float3 velocity; float life; };
+struct Face { float3 origin; float size; float3 dir; float pad; };
+
+StructuredBuffer<Particle> _Particles;
+StructuredBuffer<float3> _Velocities;
+RWStructuredBuffer<uint> _Heads;
+RWStructuredBuffer<uint> _Next;
+RWStructuredBuffer<Kernel> _Kernels;
+RWStructuredBuffer<int4> _Candidates;
+RWStructuredBuffer<uint> _Table;
+RWStructuredBuffer<int3> _Keys;
+RWByteAddressBuffer _Counters; // dispatch XYZ, living bubbles
+RWStructuredBuffer<uint2> _Raw; // fixed point density and post-blur droplet
+RWStructuredBuffer<float> _Field;
+AppendStructuredBuffer<int4> _Visible;
+RWTexture3D<half> _Atlas;
+RWStructuredBuffer<Bubble> _Bubbles;
+RWStructuredBuffer<Face> _Faces;
+
+uint _Count, _Mask, _Aniso, _BubbleCount, _Seed, _FaceCount;
+float _Iso, _DropletRadius, _SpawnRate, _Viscosity, _FloorY, _Dt;
+
+uint Hash(int3 p)
+{
+    return (p.x*73856093u ^ p.y*19349663u ^ p.z*83492791u) & _Mask;
+}
+
+float Poly6(float r2)
+{
+    float s = saturate(1 - r2);
+    return s*s*s * 1.56668147; // 315 / (64 pi)
+}
+
+[numthreads(128,1,1)]
+void Clear(uint i : SV_DispatchThreadID)
+{
+    if (i > _Mask) return;
+    _Heads[i] = 0;
+    _Table[i] = 0;
+    if (i == 0) _Counters.Store4(0, uint4(0,1,1,0));
+}
+
+[numthreads(64,1,1)]
+void Bin(uint i : SV_DispatchThreadID)
+{
+    if (i >= _Count) return;
+    uint head;
+    InterlockedExchange(_Heads[Hash((int3)floor(_Particles[i].pos))], i+1, head);
+    _Next[i] = head;
+}
+
+// Match ComputeCovarianceJob's normalized, eigenvalue-clamped inverse covariance.
+float3x3 Anisotropy(float3x3 a)
+{
+    float3x3 basis = float3x3(1,0,0, 0,1,0, 0,0,1);
+    float trace = a[0][0]+a[1][1]+a[2][2];
+    if (trace <= 1e-8) return basis;
+    a *= 3 / trace;
+    [loop] for (int sweep=0; sweep<10; sweep++)
+    {
+        // Pick the largest off-diagonal term. Explicit planes avoid dynamic
+        // matrix writes that force the DX compiler to unroll the whole loop.
+        float3 off = abs(float3(a[0][1],a[0][2],a[1][2]));
+        bool yz = off.z >= max(off.x,off.y);
+        bool xz = !yz && off.y >= off.x;
+        float pq = yz ? a[1][2] : xz ? a[0][2] : a[0][1];
+        if (abs(pq) < 1e-6) break;
+        float tau = ((yz || xz ? a[2][2] : a[1][1]) - (yz ? a[1][1] : a[0][0])) / (2*pq);
+        float t = (tau < 0 ? -1 : 1) / (abs(tau)+sqrt(1+tau*tau));
+        float c = rsqrt(1+t*t);
+        float s = t*c;
+        float3x3 j = float3x3(c,s,0, -s,c,0, 0,0,1);
+        if (xz) j = float3x3(c,0,s, 0,1,0, -s,0,c);
+        if (yz) j = float3x3(1,0,0, 0,c,s, 0,-s,c);
+        a = mul(transpose(j), mul(a,j));
+        basis = mul(basis,j);
+    }
+    float3 inv = rcp(max(0.1, float3(a[0][0],a[1][1],a[2][2])));
+    inv *= 3 / (inv.x+inv.y+inv.z);
+    return mul(mul(basis,float3x3(inv.x,0,0, 0,inv.y,0, 0,0,inv.z)),transpose(basis));
+}
+
+float3x3 Outer(float3 d)
+{
+    return float3x3(d.x*d,d.y*d,d.z*d);
+}
+
+int3 Corner(uint i) { return int3(i&1, (i>>1)&1, i>>2); }
+int3 Neighbor(uint i) { return int3(i%3,(i/3)%3,i/9)-1; }
+
+[numthreads(64,1,1)]
+void Smooth(uint i : SV_DispatchThreadID)
+{
+    if (i >= _Count) return;
+    float3 pos = _Particles[i].pos;
+    float rho=0;
+    float3 sum=0;
+    float3x3 cov=0;
+    int neighbors=0;
+    [loop] for (uint n=0; n<27; ++n)
+    {
+        int3 cell = (int3)floor(pos)+Neighbor(n);
+        [allow_uav_condition] for (uint link=_Heads[Hash(cell)]; link!=0; link=_Next[link-1])
+        {
+            float3 other = _Particles[link-1].pos;
+            if (any((int3)floor(other)!=cell)) continue;
+            float3 d = other-pos;
+            float r2 = dot(d,d);
+            if (r2>1) continue;
+            float w = Poly6(r2);
+            rho += w;
+            sum += w*d;
+            if (_Aniso) cov += w*Outer(d);
+            if (r2>1e-10) neighbors++;
+        }
+    }
+    Kernel k;
+    k.mean = pos + sum/max(rho,1e-5);
+    k.droplet = _DropletRadius * max(0,3-neighbors)/3.0;
+    k.transform = float3x3(1,0,0,0,1,0,0,0,1);
+    if (_Aniso) k.transform = Anisotropy(cov-Outer(sum)/max(rho,1e-5));
+    _Kernels[i] = k;
+
+    // The five-sample support spans exactly two 4-voxel blocks on each axis.
+    int3 first = ((int3)floor(k.mean*2)-2) >> 2;
+    [unroll] for (uint b=0;b<8;++b)
+        _Candidates[i*8+b] = int4(first+Corner(b),0);
+}
+
+// Publish an immutable candidate index, never spin on another lane's progress.
+// The winner writes the dense offset, read only by subsequent dispatches.
+[numthreads(128,1,1)]
+void Allocate(uint i : SV_DispatchThreadID)
+{
+    if (i >= _Count*8) return;
+    int3 key = _Candidates[i].xyz;
+    uint h = Hash(key);
+    [allow_uav_condition] for (uint n=0; n<=_Mask; n++)
+    {
+        uint old;
+        InterlockedCompareExchange(_Table[(h+n)&_Mask],0,i+1,old);
+        if (!old)
+        {
+            uint block;
+            _Counters.InterlockedAdd(0,1,block);
+            _Keys[block] = key;
+            _Candidates[i].w = block;
+            return;
+        }
+        if (all(_Candidates[old-1].xyz == key)) return;
+    }
+}
+
+int Offset(int3 key)
+{
+    uint h = Hash(key);
+    [loop] for (uint n=0; n<=_Mask; n++)
+    {
+        uint id = _Table[(h+n)&_Mask];
+        if (!id) break;
+        int4 entry = _Candidates[id-1];
+        if (all(entry.xyz==key)) return entry.w*64;
+    }
+    return -1;
+}
+
+uint LocalIndex(int3 coord)
+{
+    int3 v = coord&3;
+    return v.x + 4*v.y + 16*v.z;
+}
+
+[numthreads(64,1,1)]
+void ClearField(uint i : SV_DispatchThreadID)
+{
+    _Raw[i] = 0;
+}
+
+// Integer atomics avoid float write races. At 2048 particles even coincident
+// kernels and the largest allowed droplet stay below uint.MaxValue.
+[numthreads(64,1,1)]
+void Project(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    Kernel k = _Kernels[group.x];
+    int3 center = (int3)floor(k.mean*2);
+    float edge = 1-k.droplet*k.droplet;
+    [unroll] for (uint m=0; m<2; ++m)
+    {
+        uint id = lane+64*m;
+        if (id>=125) continue;
+        int3 cell = center + int3(id%5,(id/5)%5,id/25)-2;
+        float3 d = (cell+0.5)*0.5-k.mean;
+        float3 a = mul(k.transform,d);
+        float density = Poly6(dot(a,a));
+        float s = saturate(1-dot(d,d))/edge;
+        float drop = k.droplet>0 ? _Iso*s*s*s : 0;
+        if (density+drop==0) continue;
+        int off = Offset(cell>>2);
+        if (off<0) continue;
+        uint at = off + LocalIndex(cell);
+        InterlockedAdd(_Raw[at].x,(uint)round(density*65536));
+        if (drop>0) InterlockedAdd(_Raw[at].y,(uint)round(drop*2048));
+    }
+}
+
+groupshared int offsets[27];
+groupshared float window[216];
+groupshared uint above, below, visible;
+
+void LoadNeighbors(int3 key, uint lane)
+{
+    if (lane<27) offsets[lane] = Offset(key+Neighbor(lane));
+}
+
+int GridIndex(int3 local)
+{
+    int3 n = (local>>2)+1;
+    int off = offsets[n.x+3*n.y+9*n.z];
+    return off<0 ? -1 : off+(int)LocalIndex(local);
+}
+
+[numthreads(4,4,4)]
+void Blur(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+    LoadNeighbors(_Keys[group.x],lane);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint j=lane;j<216;j+=64)
+    {
+        int index = GridIndex(int3(j%6,(j/6)%6,j/36)-1);
+        window[j] = index<0 ? 0 : _Raw[max(index,0)].x/65536.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint src = tid.x+6*tid.y+36*tid.z;
+    float sum=0;
+    [unroll] for (uint z=0;z<3;z++)
+    [unroll] for (uint y=0;y<3;y++)
+    {
+        uint off = src+6*y+36*z;
+        sum += window[off]+window[off+1]+window[off+2];
+    }
+    // Same 27-sample sum and normalization as GridBlurJob.
+    uint dst = 64*group.x+lane;
+    _Field[dst] = sum/(24-6*sqrt(2.0)-4*sqrt(3.0)) + _Raw[dst].y/2048.0;
+}
+
+// A regular proxy covers cells 0..3. If a negative neighbour is absent,
+// the crossing from its zero density to our first sample belongs to cell -1.
+// Store samples -2..5 so that even that cell has a halo for central differences.
+[numthreads(4,4,4)]
+void Pack(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+    uint b = group.x;
+    int3 key = _Keys[b];
+    LoadNeighbors(key,lane);
+    if (!lane) { above=0; below=0; }
+    GroupMemoryBarrierWithGroupSync();
+    float data[8];
+    uint high=0;
+    bool low=false;
+    [unroll] for (uint i=0;i<8;i++)
+    {
+        int3 v = int3(tid)+Corner(i)*4-2;
+        int index = GridIndex(v);
+        data[i] = index<0 ? 0 : _Field[max(0,index)];
+        if (all(v>=0) && all(v<=4))
+        {
+            // Bit n marks a possible crossing in block key - Corner(n).
+            // A sample can reach a preceding block only on a zero coordinate.
+            uint owners = (v.x==0 ? 0xffu : 0x55u) &
+                          (v.y==0 ? 0xffu : 0x33u) &
+                          (v.z==0 ? 0xffu : 0x0fu);
+            if (data[i]>_Iso) high |= owners;
+            else low = true;
+        }
+    }
+    if (high) InterlockedOr(above,high);
+    if (low) InterlockedOr(below,1);
+    GroupMemoryBarrierWithGroupSync();
+    if (!above) return;
+    if (!lane)
+    {
+        uint extend = 0;
+        [unroll] for (uint n=1;n<8;n++)
+            if ((above & (1u<<n)) && GridIndex(-Corner(n))<0) extend |= n;
+        // Keep one draw instance per block. The low bits encode X/Y/Z padding.
+        visible = below | extend;
+        if (visible) _Visible.Append(int4(key,(b<<3)|extend));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!visible) return;
+    int3 origin = int3(b&31,(b>>5)&31,b>>10)*8;
+    [unroll] for (uint j=0;j<8;j++)
+        _Atlas[origin+int3(tid)+Corner(j)*4] = (half)data[j];
+}
+
+float Random01(inout uint state)
+{
+    state = state*747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28)+4)) ^ state)*277803737u;
+    return ((word>>22)^word) * (1.0/4294967296.0);
+}
+
+float Density(float3 pos)
+{
+    int3 cell = (int3)floor(pos*2);
+    int off = Offset(cell>>2);
+    return off<0 ? 0 : _Raw[max(off,0)+LocalIndex(cell)].x/65536.0;
+}
+
+// Each lane owns a persistent bubble slot. Empty slots sample the dense
+// underside of the current particles instead of scanning all sparse blocks.
+[numthreads(64,1,1)]
+void Bubbles(uint i : SV_DispatchThreadID)
+{
+    if (i>=_BubbleCount) return;
+    Bubble b = _Bubbles[i];
+    if (b.life<0)
+    {
+        uint rng = _Seed*65537u+i;
+        if (Random01(rng)>_SpawnRate) return;
+        float3 p = _Particles[min((uint)(Random01(rng)*_Count),_Count-1)].pos;
+        if (p.y>_FloorY+1.5 || Density(p)<1.2*_Iso) return;
+        b.pos = p;
+        b.life = 0;
+        b.radius = (0.3+Random01(rng)*0.7)*0.5;
+        b.velocity = float3(0,b.radius*2,0);
+    }
+
+    float3 velocity = 0;
+    float rho = 0;
+    [loop] for (uint n=0;n<27;n++)
+    {
+        int3 cell = (int3)floor(b.pos)+Neighbor(n);
+        [allow_uav_condition] for (uint link=_Heads[Hash(cell)];link!=0;link=_Next[link-1])
+        {
+            float3 p = _Particles[link-1].pos;
+            if (any((int3)floor(p)!=cell)) continue;
+            float3 d = b.pos-p;
+            float w = Poly6(dot(d,d));
+            velocity += w*_Velocities[link-1];
+            rho += w;
+        }
+    }
+    float factor = min(4,b.pos.y)*0.25;
+    b.velocity = lerp(b.velocity,velocity/max(rho,1e-5),float3(factor,_Viscosity,factor));
+    b.velocity.y += b.radius*b.radius*_Dt*10;
+    b.pos += b.velocity*_Dt*2;
+    b.radius *= 1.002;
+    b.life += _Dt;
+    if (Density(b.pos)<_Iso)
+    {
+        b.life = -1;
+        b.radius = 0;
+    }
+    else
+    {
+        uint unused;
+        _Counters.InterlockedAdd(12,1,unused);
+    }
+    _Bubbles[i] = b;
+}
+
+float SampleField(float3 coord)
+{
+    int3 start = (int3)floor(coord);
+    float3 f = frac(coord);
+    float sum = 0;
+    [loop] for (uint i=0;i<8;i++)
+    {
+        int3 bit = Corner(i);
+        int3 c = start+bit;
+        int off = Offset(c>>2);
+        if (off<0) continue;
+        float3 w = lerp(1-f,f,bit);
+        sum += w.x*w.y*w.z*_Field[off+LocalIndex(c)];
+    }
+    return sum;
+}
+
+[numthreads(32,1,1)]
+void Eyes(uint i : SV_DispatchThreadID)
+{
+    if (i>=_FaceCount) return;
+    Face face = _Faces[i];
+    float prev = SampleField(face.origin*2);
+    [loop] for (int s=1; s<=40; s++)
+    {
+        float value = SampleField(face.origin*2 + face.dir*(s*0.5));
+        if (prev>=_Iso && value<_Iso)
+        {
+            float t = s-1+saturate((prev-_Iso)/max(prev-value,1e-6));
+            face.origin += face.dir*t*0.25;
+            break;
+        }
+        prev = value;
+    }
+    _Faces[i] = face;
+}

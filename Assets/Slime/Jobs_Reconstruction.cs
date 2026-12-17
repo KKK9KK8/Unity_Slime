@@ -18,7 +18,7 @@ namespace Slime
             {
                 float3 min = new float3(float.MaxValue);
                 float3 max = new float3(float.MinValue);
-                for (int i = 1; i < Ps.Length; ++i)
+                for (int i = 0; i < Ps.Length; ++i)
                 {
                     min = math.min(min, Ps[i].Position);
                     max = math.max(max, Ps[i].Position);
